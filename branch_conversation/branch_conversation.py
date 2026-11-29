@@ -602,19 +602,8 @@ def get_conversation_turns(cid: str, status: str = "") -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 3. Auto-Open Newly Cloned Conversation Inside Antigravity Window (Win32)
+# 3. Auto-Open Newly Cloned Conversation Inside Antigravity Window (Zero-Coord)
 # ---------------------------------------------------------------------------
-def _get_antigravity_zoom_factor() -> float:
-    try:
-        if APP_STORAGE_PATH.exists():
-            data = json.loads(APP_STORAGE_PATH.read_text(encoding="utf-8", errors="ignore"))
-            zl = float(data.get("zoomLevel", "0"))
-            return 1.2 ** zl
-    except Exception:
-        pass
-    return 1.0
-
-
 def _attach_win32_default_desktop() -> None:
     if sys.platform != "win32":
         return
@@ -648,109 +637,231 @@ def _is_vscode_ide_window(title: str, exe_path: str) -> bool:
     return False
 
 
+def _win32_clipboard_get_text() -> str | None:
+    """Safely read Unicode text from the Windows clipboard without altering non-text clipboard contents."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    CF_UNICODETEXT = 13
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            retry_transient = False
+            try:
+                if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                    return None
+                hdata = user32.GetClipboardData(CF_UNICODETEXT)
+                if not hdata:
+                    retry_transient = True
+                else:
+                    ptr = kernel32.GlobalLock(hdata)
+                    if not ptr:
+                        retry_transient = True
+                    else:
+                        try:
+                            return ctypes.wstring_at(ptr)
+                        finally:
+                            kernel32.GlobalUnlock(hdata)
+            finally:
+                user32.CloseClipboard()
+            if not retry_transient:
+                return None
+        time.sleep(0.025)
+    return None
+
+
+def _win32_clipboard_set_text(text: str) -> bool:
+    """Safely write Unicode text to the Windows clipboard (64-bit safe ctypes handles)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    raw = (text + "\x00").encode("utf-16-le")
+    # MSDN recommends a non-NULL owner HWND for EmptyClipboard()+SetClipboardData()
+    owner_hwnd = user32.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, ctypes.c_void_p(-3), None, None, None)
+    try:
+        for _ in range(10):
+            if user32.OpenClipboard(owner_hwnd or None):
+                try:
+                    if not user32.EmptyClipboard():
+                        return False
+                    hglob = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+                    if not hglob:
+                        return False
+                    ptr = kernel32.GlobalLock(hglob)
+                    if not ptr:
+                        kernel32.GlobalFree(hglob)
+                        return False
+                    try:
+                        ctypes.memmove(ptr, raw, len(raw))
+                    finally:
+                        kernel32.GlobalUnlock(hglob)
+                    if not user32.SetClipboardData(CF_UNICODETEXT, hglob):
+                        kernel32.GlobalFree(hglob)
+                        return False
+                    return True
+                finally:
+                    user32.CloseClipboard()
+            time.sleep(0.025)
+        return False
+    finally:
+        if owner_hwnd:
+            user32.DestroyWindow(owner_hwnd)
+
+
 def _auto_open_in_antigravity_linux(search_token: str) -> bool:
-    """Finds Antigravity X11 main window, clicks the top-left Search icon, pastes search_token, and presses Return."""
-    if not shutil.which("xdotool"):
+    """
+    Zero-coordinate auto-open on Linux X11: activates the Antigravity main window,
+    opens the native Conversations Picker via Ctrl+K, pastes `search_token` via
+    clipboard (avoiding CJK IME interception), and presses Return.
+    Completely independent of resolution, DPI, zoom level, and window decorations.
+    """
+    if not search_token or not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
         return False
 
+    win_id: int | None = None
     try:
         from Xlib import X, display as xdisplay
         from Xlib.protocol import event as xevent
-    except ImportError:
-        return False
 
-    try:
         dpy = xdisplay.Display()
-        root = dpy.screen().root
-        atom_role = dpy.intern_atom("WM_WINDOW_ROLE")
-        atom_active = dpy.intern_atom("_NET_ACTIVE_WINDOW")
-        atom_state = dpy.intern_atom("_NET_WM_STATE")
-        atom_max_h = dpy.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ")
-        atom_max_v = dpy.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")
-        atom_extents = dpy.intern_atom("_GTK_FRAME_EXTENTS")
+        try:
+            root = dpy.screen().root
+            atom_role = dpy.intern_atom("WM_WINDOW_ROLE")
+            atom_active = dpy.intern_atom("_NET_ACTIVE_WINDOW")
 
-        target_win = None
-        for w in root.query_tree().children:
-            try:
-                wm_cls = w.get_wm_class()
-                if not wm_cls or not any("antigravity" == c.lower() for c in wm_cls):
-                    continue
-                if w.get_wm_transient_for():
-                    continue
-                role_prop = w.get_full_property(atom_role, X.AnyPropertyType)
-                if role_prop and role_prop.value:
-                    role_str = (
-                        role_prop.value.decode("utf-8", errors="ignore").strip("\x00")
-                        if isinstance(role_prop.value, bytes)
-                        else str(role_prop.value)
-                    )
-                    if role_str != "browser-window":
+            target_win = None
+            for w in root.query_tree().children:
+                try:
+                    wm_cls = w.get_wm_class()
+                    if not wm_cls or not any("antigravity" == c.lower() for c in wm_cls):
                         continue
-                geom = w.get_geometry()
-                if geom.width >= 320 and geom.height >= 200:
-                    target_win = w
+                    if w.get_wm_transient_for():
+                        continue
+                    role_prop = w.get_full_property(atom_role, X.AnyPropertyType)
+                    if role_prop and role_prop.value:
+                        role_str = (
+                            role_prop.value.decode("utf-8", errors="ignore").strip("\x00")
+                            if isinstance(role_prop.value, bytes)
+                            else str(role_prop.value)
+                        )
+                        if role_str != "browser-window":
+                            continue
+                    geom = w.get_geometry()
+                    if geom.width >= 320 and geom.height >= 200:
+                        target_win = w
+                        break
+                except Exception:
+                    continue
+
+            if target_win is not None:
+                attrs = target_win.get_attributes()
+                if attrs.map_state != X.IsViewable:
+                    target_win.map()
+                ev = xevent.ClientMessage(
+                    window=target_win,
+                    client_type=atom_active,
+                    data=(32, [2, X.CurrentTime, 0, 0, 0]),
+                )
+                root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+                dpy.flush()
+                win_id = int(target_win.id)
+        finally:
+            dpy.close()
+    except Exception:
+        win_id = None
+
+    # Fallback when python-xlib is absent: locate window directly via xdotool
+    if win_id is None:
+        for flag in ("--class", "--classname"):
+            try:
+                out = subprocess.run(
+                    ["xdotool", "search", "--onlyvisible", flag, "antigravity"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                cands = [ln.strip() for ln in (out.stdout or "").splitlines() if ln.strip().isdigit()]
+                if cands:
+                    win_id = int(cands[0])
                     break
             except Exception:
                 continue
 
-        if target_win is None:
-            dpy.close()
-            return False
+    if win_id is None:
+        return False
 
-        attrs = target_win.get_attributes()
-        if attrs.map_state != X.IsViewable:
-            target_win.map()
-        ev = xevent.ClientMessage(
-            window=target_win,
-            client_type=atom_active,
-            data=(32, [2, X.CurrentTime, 0, 0, 0]),
+    clip_tool = "xclip" if shutil.which("xclip") else ("xsel" if shutil.which("xsel") else None)
+    prev_clip: bytes | None = None
+    clip_swapped = False
+
+    try:
+        subprocess.run(
+            ["xdotool", "windowactivate", "--sync", str(win_id)],
+            capture_output=True,
+            timeout=3,
+            check=False,
         )
-        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
-        dpy.flush()
         time.sleep(0.18)
 
-        coords = root.translate_coords(target_win, 0, 0)
-        inset_left = 0
-        inset_top = 0
-        st_prop = target_win.get_full_property(atom_state, X.AnyPropertyType)
-        states = set(st_prop.value) if (st_prop and st_prop.value) else set()
-        if (atom_max_h not in states) and (atom_max_v not in states):
-            ext_prop = target_win.get_full_property(atom_extents, X.AnyPropertyType)
-            if ext_prop and ext_prop.value and len(ext_prop.value) >= 4:
-                inset_left = int(ext_prop.value[0])
-                inset_top = int(ext_prop.value[2])
+        # Open Antigravity's native Conversations Picker (resolution/DPI/layout independent)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+k"], check=True, timeout=3)
+        time.sleep(0.28)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True, timeout=3)
+        time.sleep(0.04)
 
-        frame_left = coords.x + inset_left
-        frame_top = coords.y + inset_top
-
-        dpi_scale = 1.0
-        try:
-            xrdb_out = subprocess.check_output(["xrdb", "-query"], text=True, timeout=2)
-            m = re.search(r"Xft\.dpi:\s*([0-9.]+)", xrdb_out)
-            if m and float(m.group(1)) > 48:
-                dpi_scale = float(m.group(1)) / 96.0
-        except Exception:
-            pass
-
-        zoom = _get_antigravity_zoom_factor()
-        search_x = frame_left + round(170.5 * zoom * dpi_scale)
-        search_y = frame_top + round((43.5 + 21.0 * zoom) * dpi_scale)
-
-        old_qp = root.query_pointer()
-        old_x, old_y = int(old_qp.root_x), int(old_qp.root_y)
-        dpy.close()
-
-        subprocess.run(
-            ["xdotool", "mousemove", "--sync", str(search_x), str(search_y), "click", "1"],
-            check=True,
-            timeout=4,
-        )
-        subprocess.run(["xdotool", "mousemove", str(old_x), str(old_y)], check=False, timeout=2)
-        time.sleep(0.24)
-
-        if shutil.which("xclip"):
-            prev_clip: bytes | None = None
-            res = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, timeout=2)
+        if clip_tool == "xclip":
+            res = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, timeout=2, check=False)
             if res.returncode == 0:
                 prev_clip = res.stdout
             subprocess.run(
@@ -759,19 +870,38 @@ def _auto_open_in_antigravity_linux(search_token: str) -> bool:
                 check=True,
                 timeout=3,
             )
+            clip_swapped = True
             subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], check=True, timeout=3)
-            time.sleep(0.32)
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=3)
-            time.sleep(0.08)
-            if prev_clip is not None:
-                subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=prev_clip, check=False, timeout=2)
+        elif clip_tool == "xsel":
+            res = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, timeout=2, check=False)
+            if res.returncode == 0:
+                prev_clip = res.stdout
+            subprocess.run(
+                ["xsel", "--clipboard", "--input"],
+                input=search_token.encode("utf-8"),
+                check=True,
+                timeout=3,
+            )
+            clip_swapped = True
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+v"], check=True, timeout=3)
         else:
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "10", search_token], check=True, timeout=4)
-            time.sleep(0.32)
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=3)
+
+        time.sleep(0.58)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=3)
+        time.sleep(0.08)
         return True
     except Exception:
         return False
+    finally:
+        if clip_swapped and prev_clip is not None:
+            try:
+                if clip_tool == "xclip":
+                    subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=prev_clip, check=False, timeout=2)
+                elif clip_tool == "xsel":
+                    subprocess.run(["xsel", "--clipboard", "--input"], input=prev_clip, check=False, timeout=2)
+            except Exception:
+                pass
 
 
 def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid: str = "") -> bool:
@@ -811,44 +941,48 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
                 if app_name == "Antigravity" and search_token:
                     # Use clipboard + Cmd+V instead of `keystroke` so Chinese/CJK IME never intercepts ASCII tokens
                     prev_clip: bytes | None = None
-                    if shutil.which("pbpaste"):
-                        cp_out = subprocess.run(["pbpaste"], capture_output=True, timeout=2.0, check=False)
-                        if cp_out.returncode == 0:
-                            prev_clip = cp_out.stdout
-                    if shutil.which("pbcopy"):
-                        subprocess.run(
-                            ["pbcopy"],
-                            input=search_token.encode("utf-8"),
-                            timeout=2.0,
+                    clip_swapped = False
+                    try:
+                        if shutil.which("pbpaste"):
+                            cp_out = subprocess.run(["pbpaste"], capture_output=True, timeout=2.0, check=False)
+                            if cp_out.returncode == 0:
+                                prev_clip = cp_out.stdout
+                        if shutil.which("pbcopy"):
+                            subprocess.run(
+                                ["pbcopy"],
+                                input=search_token.encode("utf-8"),
+                                timeout=2.0,
+                                check=False,
+                            )
+                            clip_swapped = True
+                        nav = subprocess.run(
+                            [
+                                "osascript",
+                                "-e",
+                                "delay 0.22",
+                                "-e",
+                                'tell application "System Events" to keystroke "k" using command down',
+                                "-e",
+                                "delay 0.28",
+                                "-e",
+                                'tell application "System Events" to keystroke "a" using command down',
+                                "-e",
+                                "delay 0.05",
+                                "-e",
+                                'tell application "System Events" to keystroke "v" using command down',
+                                "-e",
+                                "delay 0.60",
+                                "-e",
+                                'tell application "System Events" to key code 36',
+                            ],
+                            capture_output=True,
+                            timeout=5.5,
                             check=False,
                         )
-                    nav = subprocess.run(
-                        [
-                            "osascript",
-                            "-e",
-                            "delay 0.22",
-                            "-e",
-                            'tell application "System Events" to keystroke "k" using command down',
-                            "-e",
-                            "delay 0.28",
-                            "-e",
-                            'tell application "System Events" to keystroke "a" using command down',
-                            "-e",
-                            "delay 0.05",
-                            "-e",
-                            'tell application "System Events" to keystroke "v" using command down',
-                            "-e",
-                            "delay 0.60",
-                            "-e",
-                            'tell application "System Events" to key code 36',
-                        ],
-                        capture_output=True,
-                        timeout=5.5,
-                        check=False,
-                    )
-                    if prev_clip is not None and shutil.which("pbcopy"):
-                        subprocess.run(["pbcopy"], input=prev_clip, timeout=2.0, check=False)
-                    return nav.returncode == 0
+                        return nav.returncode == 0
+                    finally:
+                        if clip_swapped and prev_clip is not None and shutil.which("pbcopy"):
+                            subprocess.run(["pbcopy"], input=prev_clip, timeout=2.0, check=False)
                 return False
             except Exception:
                 pass
@@ -857,7 +991,7 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
     if sys.platform.startswith("linux"):
         return _auto_open_in_antigravity_linux(search_token)
 
-    if sys.platform != "win32":
+    if sys.platform != "win32" or not search_token:
         return False
 
     _attach_win32_default_desktop()
@@ -865,14 +999,8 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
     import ctypes
     from ctypes import wintypes
 
-    try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except Exception:
-        pass
-
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
-    dwmapi = ctypes.windll.dwmapi
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
     user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
@@ -884,11 +1012,7 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
-    user32.GetDpiForWindow.restype = wintypes.UINT
-    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -905,6 +1029,7 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
     user32.AttachThreadInput.restype = wintypes.BOOL
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
     user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -970,12 +1095,6 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
         user32.ShowWindow(hwnd, 9)
         time.sleep(0.22)
 
-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
-    user32.WindowFromPoint.restype = wintypes.HWND
-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetAncestor.restype = wintypes.HWND
-    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
-
     # Reliable foreground handoff via AttachThreadInput (+ Alt unlock fallback if OS foreground lock resists)
     def _activate_target_window() -> bool:
         fg_h = user32.GetForegroundWindow()
@@ -999,7 +1118,7 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
         time.sleep(0.08)
         if user32.GetForegroundWindow() == hwnd:
             return True
-        # Standard Win32 foreground-lock release via synthetic VK_MENU tap
+        # Standard Win32 foreground-lock release via synthetic VK_MENU tap before activating target
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 0x0002, 0)
         user32.BringWindowToTop(hwnd)
@@ -1009,44 +1128,7 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
 
     if not _activate_target_window():
         return False
-    time.sleep(0.14)
-
-    frame = wintypes.RECT()
-    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)) != 0:
-        user32.GetWindowRect(hwnd, ctypes.byref(frame))
-
-    dpi = user32.GetDpiForWindow(hwnd) or 96
-    dpi_scale = dpi / 96.0
-    zoom = _get_antigravity_zoom_factor()
-
-    # Exact Antigravity 2.0 toolbar Search icon center across zoomLevel & DPI
-    # Toolbar layout: [A logo] [Sidebar] [Back] [Forward] [Search -> 170.5 CSS px]
-    search_x = frame.left + round(170.5 * zoom * dpi_scale)
-    search_y = frame.top + round((34.0 + 23.0 * zoom) * dpi_scale)
-
-    hit_hwnd = user32.WindowFromPoint(wintypes.POINT(search_x, search_y))
-    if hit_hwnd:
-        root_hit = user32.GetAncestor(hit_hwnd, 2)  # GA_ROOT = 2
-        if root_hit and int(root_hit) != int(hwnd):
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            time.sleep(0.08)
-            hit_hwnd2 = user32.WindowFromPoint(wintypes.POINT(search_x, search_y))
-            root_hit2 = user32.GetAncestor(hit_hwnd2, 2) if hit_hwnd2 else 0
-            if root_hit2 and int(root_hit2) != int(hwnd):
-                return False
-
-    old_pt = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(old_pt))
-
-    user32.SetCursorPos(search_x, search_y)
-    time.sleep(0.03)
-    user32.mouse_event(0x0002, 0, 0, 0, 0)
-    user32.mouse_event(0x0004, 0, 0, 0, 0)
-    time.sleep(0.03)
-    user32.SetCursorPos(old_pt.x, old_pt.y)
-
-    time.sleep(0.36)
+    time.sleep(0.16)
     if user32.GetForegroundWindow() != hwnd:
         return False
 
@@ -1083,34 +1165,65 @@ def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid
         ev.u.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0x0002 if up else 0, time=0, dwExtraInfo=0)
         return ev
 
-    # Select any residual search query (Ctrl+A) so typing search_token cleanly replaces it
-    sel_all = (INPUT * 4)(
-        _vk_ev(0x11, False),
-        _vk_ev(0x41, False),
-        _vk_ev(0x41, True),
-        _vk_ev(0x11, True),
-    )
-    user32.SendInput(4, sel_all, ctypes.sizeof(INPUT))
-    time.sleep(0.03)
+    def _send_chord(mod_vk: int, key_vk: int) -> None:
+        seq = (INPUT * 4)(
+            _vk_ev(mod_vk, False),
+            _vk_ev(key_vk, False),
+            _vk_ev(key_vk, True),
+            _vk_ev(mod_vk, True),
+        )
+        user32.SendInput(4, seq, ctypes.sizeof(INPUT))
 
-    inputs: list[INPUT] = []
-    for ch in search_token:
-        code = ord(ch)
-        down = INPUT(type=1)
-        down.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004, time=0, dwExtraInfo=0)
-        up = INPUT(type=1)
-        up.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004 | 0x0002, time=0, dwExtraInfo=0)
-        inputs.extend([down, up])
+    # Open Antigravity's official Conversations Picker via Ctrl+K (0 pixel coords, DPI/zoom/layout independent)
+    _send_chord(0x11, 0x4B)  # Ctrl+K
+    time.sleep(0.28)
+    if user32.GetForegroundWindow() != hwnd:
+        return False
 
-    arr = (INPUT * len(inputs))(*inputs)
-    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    # Select any residual query in the picker input (Ctrl+A)
+    _send_chord(0x11, 0x41)  # Ctrl+A
+    time.sleep(0.04)
 
-    # Allow React search debounce + SQLite FTS5 query (including multi-chunk conversations) to settle before Enter
-    time.sleep(0.62)
-    enter_arr = (INPUT * 2)(_vk_ev(0x0D, False), _vk_ev(0x0D, True))
-    user32.SendInput(2, enter_arr, ctypes.sizeof(INPUT))
-    time.sleep(0.12)
-    return True
+    # Paste search_token via clipboard + Ctrl+V when clipboard is empty or holds text (preserving images/files!),
+    # bypassing CJK IME cleanly and restoring previous clipboard text afterwards
+    prev_clip = _win32_clipboard_get_text()
+    try:
+        user32.CountClipboardFormats.argtypes = []
+        user32.CountClipboardFormats.restype = ctypes.c_int
+        can_use_clip = (prev_clip is not None) or (user32.CountClipboardFormats() == 0)
+    except Exception:
+        can_use_clip = prev_clip is not None
+    clip_swapped = False
+    try:
+        if can_use_clip and _win32_clipboard_set_text(search_token):
+            clip_swapped = True
+            time.sleep(0.03)
+            _send_chord(0x11, 0x56)  # Ctrl+V
+            time.sleep(0.18)
+        else:
+            # Fallback if clipboard has non-text data (e.g. screenshot) or is locked: send KEYEVENTF_UNICODE directly
+            inputs: list[INPUT] = []
+            for ch in search_token:
+                code = ord(ch)
+                down = INPUT(type=1)
+                down.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004, time=0, dwExtraInfo=0)
+                up = INPUT(type=1)
+                up.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=0x0004 | 0x0002, time=0, dwExtraInfo=0)
+                inputs.extend([down, up])
+            arr = (INPUT * len(inputs))(*inputs)
+            user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+        # Allow React search debounce + SQLite FTS5 query (including large multi-chunk conversations) to settle
+        time.sleep(0.56 if clip_swapped else 0.62)
+        if user32.GetForegroundWindow() != hwnd:
+            return False
+        enter_arr = (INPUT * 2)(_vk_ev(0x0D, False), _vk_ev(0x0D, True))
+        user32.SendInput(2, enter_arr, ctypes.sizeof(INPUT))
+        time.sleep(0.12)
+        return True
+    finally:
+        if clip_swapped and prev_clip is not None:
+            _win32_clipboard_set_text(prev_clip)
 
 
 # ---------------------------------------------------------------------------
@@ -4349,9 +4462,20 @@ def run_gui() -> None:
                         parent=root,
                     )
                 else:
+                    # Copy search_token so the user can jump in immediately with Ctrl+K -> Ctrl+V -> Enter
+                    try:
+                        root.clipboard_clear()
+                        root.clipboard_append(res["search_token"])
+                        root.update_idletasks()
+                    except Exception:
+                        pass
+                    shortcut_hint = "Cmd+K → Cmd+V → 回车" if sys.platform == "darwin" else "Ctrl+K → Ctrl+V → 回车"
                     messagebox.showinfo(
                         "分支已创建",
-                        f"已成功创建分支：{res['new_title']}\n\n请在 Antigravity 左上角搜索框粘贴或搜索标题打开（跳转链接已复制到剪贴板）。",
+                        f"已成功创建分支：{res['new_title']}\n\n"
+                        f"自动切换未生效（如 Wayland/权限限制或未启动桌面端）。\n"
+                        f"已为您复制专属搜索码（{res['search_token']}）：\n"
+                        f"切到 Antigravity 后按 {shortcut_hint} 即可秒开！",
                         parent=root,
                     )
             root.destroy()
@@ -4984,11 +5108,19 @@ def run_gui() -> None:
                 root.update_idletasks()
                 if not opened:
                     _restore_root_after_failed_open(saved_geom)
+                    try:
+                        root.clipboard_clear()
+                        root.clipboard_append(res["search_token"])
+                        root.update_idletasks()
+                    except Exception:
+                        pass
+                    shortcut_hint = "Cmd+K → Cmd+V → 回车" if sys.platform == "darwin" else "Ctrl+K → Ctrl+V → 回车"
                     messagebox.showinfo(
                         "导入成功",
                         f"已成功导入对话：{res['new_title']}\n"
                         f"（同步迁移子对话：{res.get('imported_children', 0)} 个）\n\n"
-                        f"请在 Antigravity 左上角 🔍 搜索框输入或粘贴标题打开（搜索码 {res['search_token']} 或标题均可秒搜，跳转链接也已复制到剪贴板）！",
+                        f"已为您复制专属搜索码（{res['search_token']}）：\n"
+                        f"切到 Antigravity 后按 {shortcut_hint} 即可秒开！",
                         parent=root,
                     )
                 root.destroy()
