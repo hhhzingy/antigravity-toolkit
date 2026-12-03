@@ -222,6 +222,62 @@ def rebuild_raw_summary(
     return serialize_pb_fields(new_fields)
 
 
+def _is_pb_timestamp_blob(raw: bytes) -> bool:
+    if not (2 <= len(raw) <= 24):
+        return False
+    try:
+        sub = parse_pb_fields(raw)
+        if not sub:
+            return False
+        d = {fn: val for fn, wt, val in sub if wt == 0 and isinstance(val, int)}
+        return 1 in d and 1_500_000_000 <= d[1] <= 2_500_000_000
+    except Exception:
+        return False
+
+
+def bump_step_metadata_timestamps(
+    meta: bytes | None,
+    now_ns: int,
+    fields: tuple[int, ...] = (1, 6, 7, 8, 32),
+) -> bytes | None:
+    """Wire-safely update Timestamp submessages in a step's metadata protobuf to `now_ns`."""
+    if not meta:
+        return meta
+    now_ts = make_pb_timestamp(now_ns)
+    target_fields = set(fields)
+    changed = False
+    out_fields: list[tuple[int, int, int | bytes]] = []
+    for fnum, wtype, val in parse_pb_fields(meta):
+        if fnum in target_fields and wtype == 2 and isinstance(val, bytes) and _is_pb_timestamp_blob(val):
+            out_fields.append((fnum, 2, now_ts))
+            changed = True
+        else:
+            out_fields.append((fnum, wtype, val))
+    return serialize_pb_fields(out_fields) if changed else meta
+
+
+def bump_conversation_db_timestamps(conn: sqlite3.Connection, now_ns: int) -> None:
+    """Bump final step & last user-input step timestamps so Antigravity keeps this branch at top of sidebar."""
+    try:
+        last_row = conn.execute("SELECT idx, metadata FROM steps ORDER BY idx DESC LIMIT 1").fetchone()
+        last_idx = None
+        if last_row and last_row[1]:
+            last_idx = int(last_row[0])
+            new_meta = bump_step_metadata_timestamps(last_row[1], now_ns, fields=(1, 6, 7, 8, 32))
+            if new_meta and new_meta != last_row[1]:
+                conn.execute("UPDATE steps SET metadata=? WHERE idx=?", (new_meta, last_idx))
+
+        user_row = conn.execute(
+            "SELECT idx, metadata FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 1"
+        ).fetchone()
+        if user_row and user_row[1] and int(user_row[0]) != last_idx:
+            new_umeta = bump_step_metadata_timestamps(user_row[1], now_ns, fields=(1,))
+            if new_umeta and new_umeta != user_row[1]:
+                conn.execute("UPDATE steps SET metadata=? WHERE idx=?", (new_umeta, int(user_row[0])))
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # 2. Project Grouping & User-Turn Inspection Helpers
 # ---------------------------------------------------------------------------
@@ -902,6 +958,38 @@ def _auto_open_in_antigravity_linux(search_token: str) -> bool:
                     subprocess.run(["xsel", "--clipboard", "--input"], input=prev_clip, check=False, timeout=2)
             except Exception:
                 pass
+
+
+def notify_antigravity_live_sidebar(new_cid: str, new_title: str) -> bool:
+    """Wake up Antigravity's live Language Server via official ConversationService API when env vars exist."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not addr or not csrf or not new_cid:
+        return False
+    try:
+        import urllib.request
+
+        payload = json.dumps(
+            {
+                "conversationId": new_cid,
+                "annotations": {"title": new_title},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/UpdateConversation",
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=4.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def auto_open_in_antigravity(search_token: str, *, surface: str = "app", new_cid: str = "") -> bool:
@@ -1644,6 +1732,9 @@ def branch_conversation(
             int(last_user_row[0]) if (last_user_row and last_user_row[0] is not None) else -1
         )
 
+        now_ns = time.time_ns()
+        bump_conversation_db_timestamps(dst_conn, now_ns)
+
         dst_conn.commit()
         dst_conn.execute("PRAGMA journal_mode=WAL")
         dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1732,6 +1823,8 @@ def branch_conversation(
     new_row["preview"] = new_title
     new_row["step_count"] = final_step_count
     new_row["last_modified_time"] = now_iso
+    if "last_user_input_time" in new_row:
+        new_row["last_user_input_time"] = now_iso
     new_row["status"] = "CASCADE_RUN_STATUS_IDLE"
     new_row["not_fully_idle"] = 0
     new_row["killed"] = 0
@@ -1836,6 +1929,8 @@ def branch_conversation(
         sum_conn.commit()
     finally:
         sum_conn.close()
+
+    notify_antigravity_live_sidebar(new_cid, new_title)
 
     kept_turns = len([t for t in turns if t["start_idx"] < cutoff_count])
     return {

@@ -604,6 +604,10 @@ shell32.ExtractIconExW.argtypes = [
 ]
 shell32.ExtractIconExW.restype = wintypes.UINT
 
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+WM_TASKBARCREATED = user32.RegisterWindowMessageW("TaskbarCreated")
+
 
 # ---------------------------------------------------------------------------
 # 4. GDI+ Drawing Helpers (Anti-Aliased Rounded Pills, Status Dot & Icons)
@@ -1074,8 +1078,15 @@ class AntigravityCloseGuard:
                 self.hidden_hwnds.discard(h)
 
         has_agy = bool(self.hidden_hwnds) or bool(self._find_visible_antigravity_windows())
-        if has_agy and not self.tray_added:
-            self._ensure_tray_icon()
+        if has_agy:
+            if not self.tray_added:
+                self._ensure_tray_icon()
+            elif self.msg_hwnd:
+                # Self-heal if explorer.exe restarted and wiped tray icons while Antigravity stayed open
+                nid = self._make_nid()
+                if not shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)):
+                    self.tray_added = False
+                    self._ensure_tray_icon()
         elif not has_agy and self.tray_added:
             self._hide_flyout()
             self._remove_tray_icon()
@@ -1683,6 +1694,10 @@ class AntigravityCloseGuard:
 
     # ---- Hidden Message Window & Main Loop --------------------------------
     def _wnd_proc(self, hwnd: int, msg: int, wParam: int, lParam: int) -> int:
+        if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+            self.tray_added = False
+            self._sync_tray_visibility()
+            return 0
         if msg == WM_APP_HIDE_TO_TRAY:
             self._hide_to_tray(int(wParam))
             return 0
@@ -1753,6 +1768,8 @@ class AntigravityCloseGuard:
         try:
             for preview_msg in (WM_APP_SHOW_MENU_PREVIEW, WM_APP_HIDE_MENU_PREVIEW):
                 user32.ChangeWindowMessageFilterEx(self.msg_hwnd, preview_msg, 1, None)  # MSGFLT_ALLOW = 1
+            if WM_TASKBARCREATED:
+                user32.ChangeWindowMessageFilterEx(self.msg_hwnd, WM_TASKBARCREATED, 1, None)
         except Exception:
             pass
 

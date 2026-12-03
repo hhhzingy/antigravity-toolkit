@@ -2010,9 +2010,12 @@ def import_share_bundle(
             )
             new_step_counts[nc] = (steps_cnt, last_u)
 
-            # Restore WAL mode cleanly matching live Antigravity convention
+            # Restore WAL mode cleanly matching live Antigravity convention (and bump root timestamps so sidebar sorts it to top)
             wconn = sqlite3.connect(dst_db, timeout=15.0)
             try:
+                if nc == new_root_cid:
+                    bc.bump_conversation_db_timestamps(wconn, time.time_ns())
+                    wconn.commit()
                 wconn.execute("PRAGMA journal_mode=WAL")
                 wconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
@@ -2092,6 +2095,8 @@ def import_share_bundle(
             root_row["preview"] = new_title
             root_row["step_count"] = root_steps
             root_row["last_modified_time"] = now_iso
+            if "last_user_input_time" in root_row:
+                root_row["last_user_input_time"] = now_iso
             root_row["status"] = "CASCADE_RUN_STATUS_IDLE"
             root_row["project_id"] = target_pid
             root_row["workspace_uris"] = ws_uris_json
@@ -2247,6 +2252,9 @@ def import_share_bundle(
                 pass
         finally:
             sconn.close()
+
+    if agy_root is None:
+        bc.notify_antigravity_live_sidebar(new_root_cid, new_title)
 
     _emit_progress(progress_cb, 1.0, "导入完成！")
     return {
