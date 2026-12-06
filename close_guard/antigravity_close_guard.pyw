@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -207,6 +208,9 @@ FLYOUT_HEIGHT_96DPI = 266
 
 HIDDEN_WND_CLASS = "AntigravityCloseGuardHiddenWnd"
 FLYOUT_WND_CLASS = "AntigravityTrayFlyoutWnd"
+TASK_MONITOR_IPC_CLASS = "AntigravityTaskMonitorHiddenWnd"
+WM_TM_TOGGLE = WM_USER + 31
+WM_TM_QUIT = WM_USER + 33
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_NAME = "AntigravityCloseGuard"
@@ -941,16 +945,64 @@ class AntigravityCloseGuard:
                 exe = pw
         subprocess.Popen([str(exe), str(branch_script), "--gui"])
 
-    def _toggle_task_monitor(self) -> None:
+    def _find_task_monitor_script(self) -> Path | None:
         candidates = [
-            Path.home() / "mcp-gui-workspace" / "antigravity-task-monitor" / "task_monitor.py",
-            Path(__file__).resolve().parent.parent / "task_monitor" / "task_monitor.py",
+            Path(__file__).resolve().parent / "task_monitor.py",
+            Path.home() / "mcp-gui-workspace" / "antigravity-close-guard" / "task_monitor.py",
         ]
-        tm_script = next((p for p in candidates if p.exists()), None)
+        return next((p for p in candidates if p.is_file()), None)
+
+    def _is_task_monitor_visible(self) -> bool:
+        try:
+            hwnd = user32.FindWindowW(TASK_MONITOR_IPC_CLASS, None)
+            if not hwnd:
+                return False
+            st_file = Path.home() / ".gemini" / "antigravity" / "task_monitor_state.json"
+            if st_file.is_file():
+                data = json.loads(st_file.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict) and data.get("enabled") is False:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _ensure_task_monitor_started(self) -> None:
+        tm_script = self._find_task_monitor_script()
+        if tm_script is None:
+            return
+        try:
+            if user32.FindWindowW(TASK_MONITOR_IPC_CLASS, None):
+                return
+            exe = Path(sys.executable)
+            if exe.name.lower() == "python.exe":
+                pw = exe.with_name("pythonw.exe")
+                if pw.exists():
+                    exe = pw
+            subprocess.Popen([str(exe), str(tm_script)], cwd=str(tm_script.parent))
+        except Exception:
+            pass
+
+    def _stop_task_monitor(self) -> None:
+        try:
+            hwnd = user32.FindWindowW(TASK_MONITOR_IPC_CLASS, None)
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_TM_QUIT, 0, 0)
+        except Exception:
+            pass
+
+    def _toggle_task_monitor(self) -> None:
+        try:
+            hwnd = user32.FindWindowW(TASK_MONITOR_IPC_CLASS, None)
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_TM_TOGGLE, 0, 0)
+                return
+        except Exception:
+            pass
+        tm_script = self._find_task_monitor_script()
         if tm_script is None:
             self._show_balloon(
-                "未检测到任务监控浮窗",
-                "请先安装 task_monitor (模块 4) 后再使用此功能。",
+                "未检测到任务监控组件",
+                "请重新安装 close_guard 模块以启用内置置顶任务监控浮窗。",
             )
             return
         exe = Path(sys.executable)
@@ -958,7 +1010,7 @@ class AntigravityCloseGuard:
             pw = exe.with_name("pythonw.exe")
             if pw.exists():
                 exe = pw
-        subprocess.Popen([str(exe), str(tm_script), "--toggle"])
+        subprocess.Popen([str(exe), str(tm_script), "--show"], cwd=str(tm_script.parent))
 
     def _quit_antigravity_completely(self) -> None:
         if self.quitting_agy:
@@ -1518,7 +1570,8 @@ class AntigravityCloseGuard:
                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
             )
 
-            # Item 3: Task Monitor Floating Pill
+            # Item 3: Task Monitor Floating Pill (built-in companion)
+            tm_on = self._is_task_monitor_visible()
             _draw_text(
                 f_item_med if hover_id == IDM_TASK_MONITOR else f_item,
                 "任务监控浮窗",
@@ -1527,9 +1580,9 @@ class AntigravityCloseGuard:
             )
             _draw_text(
                 f_hint,
-                "显示/隐藏",
+                "开启中" if tm_on else "已关闭",
                 44 * s, r3_y, w - 18 * s, r3_y + item_h,
-                _rgb(0x10, 0xB9, 0x81) if hover_id == IDM_TASK_MONITOR else _rgb(0x9C, 0xA3, 0xAF),
+                _rgb(0x10, 0xB9, 0x81) if tm_on else _rgb(0x9C, 0xA3, 0xAF),
                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
             )
 
@@ -1797,6 +1850,7 @@ class AntigravityCloseGuard:
         if msg == WM_DESTROY:
             self._hide_flyout()
             if not self.preview_only:
+                self._stop_task_monitor()
                 self._restore_all_windows()
                 self._remove_tray_icon()
             user32.PostQuitMessage(0)
@@ -1848,6 +1902,7 @@ class AntigravityCloseGuard:
             user32.SetTimer(self.msg_hwnd, TIMER_SYNC_ID, TIMER_SYNC_MS, None)
             self.mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc_ref, self.hinstance, 0)
             self.kbd_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_proc_ref, self.hinstance, 0)
+            self._ensure_task_monitor_started()
 
         msg = wintypes.MSG()
         try:

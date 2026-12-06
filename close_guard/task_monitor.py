@@ -1,34 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antigravity Always-On-Top Floating Task Monitor (HUD Pill + Task Card)
-----------------------------------------------------------------------
-Zero-intrusion, always-on-top floating status pill for Google Antigravity
-(App 2.0 / IDE / `agy` CLI) across Windows, macOS, and Linux.
+Antigravity Always-On-Top Floating Task Monitor (Integrated with Close Guard)
+-----------------------------------------------------------------------------
+Zero-intrusion, zero-taskbar, zero-flicker floating status pill & task card for
+Google Antigravity (App 2.0 / IDE / `agy` CLI) across Windows, macOS, and Linux.
 
-Features:
-- Strictly read-only SQLite WAL monitoring (`?mode=ro`) with `mtime` short-circuit
-  (~0.0% idle CPU, zero AI quota/token cost, never locks live chats).
-- Real-time categorization:
-  * Running      : active conversations (`CASCADE_RUN_STATUS_RUNNING`), with aggregated
-                   Swarm / Subagent active child counters (`+N 子任务`).
-  * Background   : idle main conversations with active background tasks / timers /
-                   daemons (`not_fully_idle = 1`) or running Swarm/Subagent children.
-  * Completed    : live state-transition tracking (`Running/Background -> Idle`),
-                   showing emerald green dot highlight + unread count badge on the pill
-                   and a quiet 2-second auto-dismiss toast bubble (zero sound, zero focus steal).
-- One-click jump into any listed conversation via zero-coordinate Ctrl+K / Cmd+K.
-- Draggable floating pill with persistent screen coordinates, auto-translucency when idle,
-  Win11 hardware rounded corners + WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW, and `--toggle` IPC.
+Monitors in strictly read-only mode (`?mode=ro`, ~0.0% idle CPU, 0 AI quota):
+- Main conversations: Running (`CASCADE_RUN_STATUS_RUNNING`), Background
+  (`not_fully_idle = 1` or active Swarm/Subagent children aggregated as `+N 子任务`),
+  and Completed (debounced state transition -> green dot + unread badge + quiet 2s toast).
+- Side Questions (侧边聊天): Tracks `conversation_parents` + `annotations/*.pbtxt` titles
+  + live step status in `conversations/<sq_cid>.db` (`status in (1,2)` -> `3`).
 
-CLI usage:
-    pythonw task_monitor.py              # Launch always-on-top floating HUD (Windows)
-    python3 task_monitor.py              # Launch always-on-top floating HUD (macOS/Linux)
-    python  task_monitor.py --toggle     # Toggle show/hide on running instance (or launch)
-    python  task_monitor.py --quit       # Cleanly stop running instance
-    python  task_monitor.py --once       # Print live task snapshot to terminal (Headless-safe)
-    python  task_monitor.py --once --json
-    python  task_monitor.py --watch      # Live terminal watch mode (Headless/SSH)
+Design guarantees:
+- NEVER appears on the Windows Taskbar or Alt+Tab (permanently hidden Tk root +
+  withdrawn-before-show `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`).
+- ZERO flicker on state changes or completions (no periodic redraw loop, no blank
+  canvas wipes on unchanged layout, hidden-before-show toasts & cards).
+- Deterministic click-to-expand and click-again-to-collapse (zero FocusOut race).
+- Managed seamlessly alongside `antigravity_close_guard.pyw` via tray right-click.
 """
 
 from __future__ import annotations
@@ -39,6 +30,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sqlite3
@@ -64,17 +56,24 @@ WM_USER = 0x0400
 WM_TM_TOGGLE = WM_USER + 31
 WM_TM_SHOW = WM_USER + 32
 WM_TM_QUIT = WM_USER + 33
+WM_TM_HIDE = WM_USER + 34
 
 POLL_INTERVAL_SEC = 1.5
-COMPLETION_DEBOUNCE_TICKS = 1   # Require 1 extra idle confirmation (~1.5s) to prevent flicker
+COMPLETION_DEBOUNCE_TICKS = 1
 RECENT_DONE_STARTUP_WINDOW_SEC = 30 * 60
+SIDE_Q_ACTIVE_SCAN_WINDOW_SEC = 2 * 3600
 BACKGROUND_STALE_WINDOW_SEC = 48 * 3600
 MAX_DONE_ITEMS = 12
 TOAST_DURATION_MS = 2000
 
+_SQ_TITLE_RE = re.compile(
+    r'side_question_titles\s*:\s*\{\s*key\s*:\s*"([0-9a-f\-]{36})"\s+value\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}',
+    re.I,
+)
+
 
 # ---------------------------------------------------------------------------
-# 2. Live Read-Only Task State Engine (Pure Python Stdlib, Zero Lock)
+# 2. Live Read-Only Task & Side-Question State Engine
 # ---------------------------------------------------------------------------
 @dataclass
 class TaskItem:
@@ -88,7 +87,9 @@ class TaskItem:
     last_modified_ts: float = 0.0
     completed_ts: float = 0.0
     is_unread: bool = False
-    search_token: str = ""
+    is_side_question: bool = False
+    jump_title: str = ""
+    parent_title: str = ""
     surface: str = "app"
 
     def to_dict(self) -> dict[str, Any]:
@@ -103,6 +104,8 @@ class TaskItem:
             "last_modified_ts": self.last_modified_ts,
             "completed_ts": self.completed_ts,
             "is_unread": self.is_unread,
+            "is_side_question": self.is_side_question,
+            "parent_title": self.parent_title,
             "surface": self.surface,
         }
 
@@ -143,11 +146,9 @@ def _parse_iso_timestamp(val: Any) -> float:
     if not s:
         return 0.0
     try:
-        # Handle Go/SQLite timestamps like "2026-12-06 13:01:49.4296798+00:00"
         s_norm = s.replace(" ", "T")
         if s_norm.endswith("Z"):
             s_norm = s_norm[:-1] + "+00:00"
-        # Truncate fractional seconds > 6 digits for Python < 3.11 compatibility
         if "." in s_norm:
             dot_idx = s_norm.index(".")
             tz_idx = len(s_norm)
@@ -191,11 +192,38 @@ def format_clock_time(ts: float) -> str:
         return ""
 
 
+def _decode_pbtxt_str(raw: str) -> str:
+    try:
+        # Handle protobuf text escaped UTF-8 octal or JSON-like escapes gracefully
+        if "\\" not in raw:
+            return raw
+        out = bytearray()
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt in "0123" and i + 3 < n and all(c in "01234567" for c in raw[i + 1 : i + 4]):
+                    out.append(int(raw[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                esc_map = {'"': b'"', "\\": b"\\", "n": b"\n", "r": b"\r", "t": b"\t"}
+                if nxt in esc_map:
+                    out.extend(esc_map[nxt])
+                    i += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", errors="ignore")
+    except Exception:
+        return raw
+
+
 class TaskMonitorEngine:
     """
-    Stateful, strictly read-only monitor over `conversation_summaries.db`.
-    Detects active running chats, background/Swarm/subagent work, and clean
-    debounced completions (with zero DB queries when WAL mtime has not changed).
+    Strictly read-only monitor over `conversation_summaries.db`, `conversation_parents`,
+    `annotations/*.pbtxt`, and active Side Question DBs (`conversations/<sq_cid>.db`).
     """
 
     def __init__(
@@ -206,6 +234,8 @@ class TaskMonitorEngine:
     ) -> None:
         self.agy_root = agy_root or AGY_ROOT
         self.db_path = self.agy_root / "conversation_summaries.db"
+        self.conv_dir = self.agy_root / "conversations"
+        self.ann_dir = self.agy_root / "annotations"
         self.projects_dir = projects_dir or PROJECTS_DIR
         self.debounce_ticks = max(0, int(debounce_ticks))
 
@@ -214,10 +244,16 @@ class TaskMonitorEngine:
         self._projects_cache: dict[str, str] = {}
         self._projects_cache_ts: float = 0.0
 
+        # Side Question caches (mtime-keyed, zero wasted I/O)
+        self._sq_parents_cache: list[tuple[str, str]] = []          # [(sq_cid, parent_cid), ...]
+        self._sq_title_cache: dict[str, tuple[int, dict[str, str]]] = {}  # parent_cid -> (mtime_ns, {sq_cid: title})
+        self._sq_db_sig_cache: dict[str, tuple[int, int, int, int]] = {}  # sq_cid -> (db_mt, db_sz, wal_mt, wal_sz)
+        self._sq_state_cache: dict[str, tuple[bool, int, float]] = {}     # sq_cid -> (is_running, step_cnt, mtime)
+
         # Active tracking for state transitions
-        self._active_meta: dict[str, TaskItem] = {}       # cid -> last active TaskItem
-        self._pending_done_ticks: dict[str, int] = {}     # cid -> consecutive idle ticks
-        self._done_items: dict[str, TaskItem] = {}        # cid -> completed TaskItem
+        self._active_meta: dict[str, TaskItem] = {}
+        self._pending_done_ticks: dict[str, int] = {}
+        self._done_items: dict[str, TaskItem] = {}
         self._last_snapshot: TaskSnapshot = TaskSnapshot(ts=time.time(), db_available=self.db_path.is_file())
 
     def _load_projects_map(self, now: float) -> dict[str, str]:
@@ -240,18 +276,94 @@ class TaskMonitorEngine:
         self._projects_cache_ts = now
         return pmap
 
-    def _db_signature(self) -> tuple[int, int, int, int] | None:
-        if not self.db_path.is_file():
+    def _file_wal_sig(self, db_file: Path) -> tuple[int, int, int, int] | None:
+        if not db_file.is_file():
             return None
         try:
-            st_db = self.db_path.stat()
-            wal = self.db_path.with_name(self.db_path.name + "-wal")
+            st_db = db_file.stat()
+            wal = db_file.with_name(db_file.name + "-wal")
             if wal.is_file():
                 st_w = wal.stat()
                 return (st_db.st_mtime_ns, st_db.st_size, st_w.st_mtime_ns, st_w.st_size)
             return (st_db.st_mtime_ns, st_db.st_size, 0, 0)
         except OSError:
             return None
+
+    def _get_sq_title(self, parent_cid: str, sq_cid: str) -> str:
+        ann_file = self.ann_dir / f"{parent_cid}.pbtxt"
+        if not ann_file.is_file():
+            return ""
+        try:
+            mt = ann_file.stat().st_mtime_ns
+        except OSError:
+            return ""
+        cached = self._sq_title_cache.get(parent_cid)
+        if cached is None or cached[0] != mt:
+            tmap: dict[str, str] = {}
+            try:
+                txt = ann_file.read_text(encoding="utf-8", errors="ignore")
+                for m in _SQ_TITLE_RE.finditer(txt):
+                    tmap[m.group(1)] = _decode_pbtxt_str(m.group(2)).strip()
+            except Exception:
+                pass
+            self._sq_title_cache[parent_cid] = (mt, tmap)
+            cached = (mt, tmap)
+        return cached[1].get(sq_cid, "")
+
+    def _probe_side_question_db(self, sq_cid: str) -> tuple[bool, int, float]:
+        """Strictly read-only probe of a Side Question SQLite DB's latest step status."""
+        sq_db = self.conv_dir / f"{sq_cid}.db"
+        sig = self._file_wal_sig(sq_db)
+        if sig is None:
+            return False, 0, 0.0
+        mtime = max(sig[0], sig[2]) / 1e9
+        prev_sig = self._sq_db_sig_cache.get(sq_cid)
+        if prev_sig == sig and sq_cid in self._sq_state_cache:
+            return self._sq_state_cache[sq_cid]
+
+        is_running = False
+        step_cnt = 0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{sq_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+            rows = conn.execute("SELECT idx, status FROM steps ORDER BY idx DESC LIMIT 3").fetchall()
+            if rows:
+                step_cnt = int(rows[0][0]) + 1
+                # status 1 (queued/pending) or 2 (running/generating) -> active!
+                is_running = any(int(r[1]) in (1, 2) for r in rows)
+        except Exception:
+            # Keep previous state on transient lock
+            if sq_cid in self._sq_state_cache:
+                return self._sq_state_cache[sq_cid]
+            return False, 0, mtime
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        res = (is_running, step_cnt, mtime)
+        self._sq_db_sig_cache[sq_cid] = sig
+        self._sq_state_cache[sq_cid] = res
+        return res
+
+    def _has_side_question_changes(self, cur_ts: float) -> bool:
+        """Fast stat()-only check if any recent or active Side Question DB/WAL changed."""
+        if not self._sq_parents_cache:
+            return False
+        for sq_cid, _parent_cid in self._sq_parents_cache:
+            sq_db = self.conv_dir / f"{sq_cid}.db"
+            sig = self._file_wal_sig(sq_db)
+            if sig is None:
+                continue
+            mtime = max(sig[0], sig[2]) / 1e9
+            is_tracked_active = sq_cid in self._active_meta
+            if not is_tracked_active and sig[3] == 0 and (cur_ts - mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
+                continue
+            if self._sq_db_sig_cache.get(sq_cid) != sig:
+                return True
+        return False
 
     def mark_read(self, cid: str) -> None:
         item = self._done_items.get(cid)
@@ -262,10 +374,6 @@ class TaskMonitorEngine:
     def mark_all_read(self) -> None:
         for item in self._done_items.values():
             item.is_unread = False
-        self._recompute_unread_on_last()
-
-    def clear_read_done(self) -> None:
-        self._done_items = {k: v for k, v in self._done_items.items() if v.is_unread}
         self._recompute_unread_on_last()
 
     def _recompute_unread_on_last(self) -> None:
@@ -279,33 +387,37 @@ class TaskMonitorEngine:
 
     def poll(self, *, force: bool = False, now: float | None = None) -> TaskSnapshot:
         cur_ts = now if now is not None else time.time()
-        sig = self._db_signature()
+        sig = self._file_wal_sig(self.db_path)
         if sig is None:
             self._last_snapshot = TaskSnapshot(ts=cur_ts, db_available=False)
             return self._last_snapshot
 
-        # Short-circuit: if DB & WAL haven't changed and there are no pending debounced completions, skip SQLite I/O!
+        summary_changed = (sig != self._last_db_sig)
+        sq_changed = self._has_side_question_changes(cur_ts) if self._initialized else True
+
+        # Short-circuit: zero SQLite I/O when neither summaries DB nor recent Side Question DBs changed
         if (
             not force
             and self._initialized
-            and sig == self._last_db_sig
+            and not summary_changed
+            and not sq_changed
             and not self._pending_done_ticks
         ):
             self._last_snapshot.ts = cur_ts
             self._last_snapshot.newly_completed = []
             return self._last_snapshot
 
-        rows = self._query_summaries_readonly()
+        rows, sq_pairs = self._query_summaries_and_parents_readonly()
         if rows is None:
-            # Transient SQLite lock — keep previous snapshot safely
             self._last_snapshot.ts = cur_ts
             self._last_snapshot.newly_completed = []
             return self._last_snapshot
 
         self._last_db_sig = sig
+        if sq_pairs is not None:
+            self._sq_parents_cache = sq_pairs
         pmap = self._load_projects_map(cur_ts)
 
-        # Index all fetched rows by conversation_id and separate parents vs children
         by_cid: dict[str, dict[str, Any]] = {}
         children_by_parent: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -317,11 +429,13 @@ class TaskMonitorEngine:
             if parent_id:
                 children_by_parent.setdefault(parent_id, []).append(r)
 
-        # Resolve any parent conversation that was active via a child but wasn't in the top-80 window
-        missing_parents = [pid for pid in children_by_parent if pid not in by_cid]
-        if missing_parents:
-            extra = self._query_specific_cids(missing_parents)
-            for r in extra:
+        # Resolve missing parents (for Swarm/Subagents AND recent Side Questions)
+        needed_parents = {pid for pid in children_by_parent if pid not in by_cid}
+        for _sq_cid, pid in self._sq_parents_cache:
+            if pid and pid not in by_cid:
+                needed_parents.add(pid)
+        if needed_parents:
+            for r in self._query_specific_cids(list(needed_parents)):
                 cid = str(r.get("conversation_id") or "")
                 if cid:
                     by_cid[cid] = r
@@ -331,10 +445,11 @@ class TaskMonitorEngine:
         current_active_map: dict[str, TaskItem] = {}
         idle_top_rows: list[tuple[dict[str, Any], float]] = []
 
+        # 1. Main conversations + Swarm/Subagent aggregation
         for cid, r in by_cid.items():
             parent_id = str(r.get("parent_conversation_id") or "").strip()
             if parent_id:
-                continue  # Children are aggregated onto their root parent conversation
+                continue
             if int(r.get("killed") or 0) != 0:
                 continue
 
@@ -346,7 +461,6 @@ class TaskMonitorEngine:
             step_count = int(r.get("step_count") or 0)
             lm_ts = _parse_iso_timestamp(r.get("last_modified_time"))
 
-            # Aggregate active Swarm / Subagent children
             kids = children_by_parent.get(cid, [])
             active_kids: list[dict[str, Any]] = []
             for k in kids:
@@ -385,10 +499,10 @@ class TaskMonitorEngine:
                     sub_running_count=sub_cnt,
                     sub_names=sub_names,
                     last_modified_ts=lm_ts,
+                    jump_title=title,
                 )
                 running_items.append(item)
                 current_active_map[cid] = item
-                # If it resumed running, remove any stale "done" entry for this CID
                 self._done_items.pop(cid, None)
                 self._pending_done_ticks.pop(cid, None)
             elif is_bg_active:
@@ -401,6 +515,7 @@ class TaskMonitorEngine:
                     sub_running_count=sub_cnt,
                     sub_names=sub_names,
                     last_modified_ts=lm_ts,
+                    jump_title=title,
                 )
                 background_items.append(item)
                 current_active_map[cid] = item
@@ -409,83 +524,164 @@ class TaskMonitorEngine:
             else:
                 idle_top_rows.append((r, lm_ts))
 
+        # 2. Side Questions (侧边聊天) real-time monitoring
+        recent_idle_sqs: list[TaskItem] = []
+        sq_parent_lookup = {sq_cid: pid for sq_cid, pid in self._sq_parents_cache}
+        for sq_cid, par_cid in self._sq_parents_cache:
+            sq_db = self.conv_dir / f"{sq_cid}.db"
+            sq_sig = self._file_wal_sig(sq_db)
+            if sq_sig is None:
+                continue
+            sq_mtime = max(sq_sig[0], sq_sig[2]) / 1e9
+            is_prev_active = sq_cid in self._active_meta
+            if not is_prev_active and sq_sig[3] == 0 and (cur_ts - sq_mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
+                continue
+
+            is_sq_running, sq_steps, sq_mtime = self._probe_side_question_db(sq_cid)
+            par_row = by_cid.get(par_cid) or {}
+            par_title = str(par_row.get("title") or "").strip() or f"主对话 ({par_cid[:6]})"
+            proj_name = pmap.get(str(par_row.get("project_id") or "").strip(), "")
+            sq_raw_title = self._get_sq_title(par_cid, sq_cid)
+            disp_title = f"侧边 · {sq_raw_title}" if sq_raw_title else f"侧边 · {par_title}"
+
+            if is_sq_running:
+                sq_item = TaskItem(
+                    conversation_id=sq_cid,
+                    title=disp_title,
+                    state="running",
+                    project_name=proj_name,
+                    step_count=sq_steps,
+                    last_modified_ts=sq_mtime,
+                    is_side_question=True,
+                    jump_title=par_title,
+                    parent_title=par_title,
+                )
+                running_items.append(sq_item)
+                current_active_map[sq_cid] = sq_item
+                self._done_items.pop(sq_cid, None)
+                self._pending_done_ticks.pop(sq_cid, None)
+            elif sq_mtime > 0 and (cur_ts - sq_mtime) <= RECENT_DONE_STARTUP_WINDOW_SEC:
+                recent_idle_sqs.append(
+                    TaskItem(
+                        conversation_id=sq_cid,
+                        title=disp_title,
+                        state="done",
+                        project_name=proj_name,
+                        step_count=sq_steps,
+                        last_modified_ts=sq_mtime,
+                        completed_ts=sq_mtime,
+                        is_unread=False,
+                        is_side_question=True,
+                        jump_title=par_title,
+                        parent_title=par_title,
+                    )
+                )
+
         running_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
         background_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
 
         newly_completed: list[TaskItem] = []
 
         if not self._initialized:
-            # Startup baseline: seed recently finished conversations (read, NO completion toast)
-            idle_top_rows.sort(key=lambda pair: pair[1], reverse=True)
+            # Startup baseline: seed up to 5 recent completions (read, NO completion toast)
+            seed_candidates: list[TaskItem] = list(recent_idle_sqs)
             for r, lm_ts in idle_top_rows:
                 if lm_ts > 0 and (cur_ts - lm_ts) <= RECENT_DONE_STARTUP_WINDOW_SEC:
                     cid = str(r["conversation_id"])
                     proj_name = pmap.get(str(r.get("project_id") or "").strip(), "")
                     title = str(r.get("title") or "").strip() or f"未命名对话 ({cid[:8]})"
-                    self._done_items[cid] = TaskItem(
-                        conversation_id=cid,
-                        title=title,
-                        state="done",
-                        project_name=proj_name,
-                        step_count=int(r.get("step_count") or 0),
-                        last_modified_ts=lm_ts,
-                        completed_ts=lm_ts,
-                        is_unread=False,
+                    seed_candidates.append(
+                        TaskItem(
+                            conversation_id=cid,
+                            title=title,
+                            state="done",
+                            project_name=proj_name,
+                            step_count=int(r.get("step_count") or 0),
+                            last_modified_ts=lm_ts,
+                            completed_ts=lm_ts,
+                            is_unread=False,
+                            jump_title=title,
+                        )
                     )
-                    if len(self._done_items) >= 5:
-                        break
+            seed_candidates.sort(key=lambda x: x.completed_ts, reverse=True)
+            for sc in seed_candidates[:5]:
+                self._done_items[sc.conversation_id] = sc
             self._active_meta = dict(current_active_map)
             self._initialized = True
         else:
-            # Detect transitions: previously active -> no longer active
             for prev_cid, prev_item in list(self._active_meta.items()):
                 if prev_cid in current_active_map:
                     self._pending_done_ticks.pop(prev_cid, None)
                     continue
-                # Verify conversation still exists in DB (ignore deleted conversations)
-                cur_row = by_cid.get(prev_cid)
-                if cur_row is None:
-                    extra = self._query_specific_cids([prev_cid])
-                    cur_row = extra[0] if extra else None
-                if cur_row is None or int(cur_row.get("killed") or 0) != 0:
-                    self._active_meta.pop(prev_cid, None)
-                    self._pending_done_ticks.pop(prev_cid, None)
-                    continue
+
+                # Validate existence before confirming completion
+                if prev_item.is_side_question:
+                    if not (self.conv_dir / f"{prev_cid}.db").is_file():
+                        self._active_meta.pop(prev_cid, None)
+                        self._pending_done_ticks.pop(prev_cid, None)
+                        continue
+                    cur_row = None
+                else:
+                    cur_row = by_cid.get(prev_cid)
+                    if cur_row is None:
+                        extra = self._query_specific_cids([prev_cid])
+                        cur_row = extra[0] if extra else None
+                    if cur_row is None or int(cur_row.get("killed") or 0) != 0:
+                        self._active_meta.pop(prev_cid, None)
+                        self._pending_done_ticks.pop(prev_cid, None)
+                        continue
 
                 ticks = self._pending_done_ticks.get(prev_cid, 0) + 1
                 if ticks <= self.debounce_ticks:
                     self._pending_done_ticks[prev_cid] = ticks
-                    # Keep temporarily visible in its previous active bucket while debouncing
                     if prev_item.state == "running":
                         running_items.append(prev_item)
                     else:
                         background_items.append(prev_item)
                     continue
 
-                # Confirmed completed!
                 self._pending_done_ticks.pop(prev_cid, None)
                 self._active_meta.pop(prev_cid, None)
-                lm_ts = _parse_iso_timestamp(cur_row.get("last_modified_time")) or cur_ts
-                title = str(cur_row.get("title") or "").strip() or prev_item.title
-                proj_name = pmap.get(str(cur_row.get("project_id") or "").strip(), prev_item.project_name)
-                done_item = TaskItem(
-                    conversation_id=prev_cid,
-                    title=title,
-                    state="done",
-                    project_name=proj_name,
-                    step_count=int(cur_row.get("step_count") or prev_item.step_count),
-                    last_modified_ts=lm_ts,
-                    completed_ts=cur_ts,
-                    is_unread=True,
-                )
+
+                if prev_item.is_side_question:
+                    par_cid = sq_parent_lookup.get(prev_cid, "")
+                    sq_raw = self._get_sq_title(par_cid, prev_cid) if par_cid else ""
+                    fin_title = f"侧边 · {sq_raw}" if sq_raw else prev_item.title
+                    done_item = TaskItem(
+                        conversation_id=prev_cid,
+                        title=fin_title,
+                        state="done",
+                        project_name=prev_item.project_name,
+                        step_count=prev_item.step_count,
+                        last_modified_ts=cur_ts,
+                        completed_ts=cur_ts,
+                        is_unread=True,
+                        is_side_question=True,
+                        jump_title=prev_item.jump_title,
+                        parent_title=prev_item.parent_title,
+                    )
+                else:
+                    assert cur_row is not None
+                    lm_ts = _parse_iso_timestamp(cur_row.get("last_modified_time")) or cur_ts
+                    title = str(cur_row.get("title") or "").strip() or prev_item.title
+                    proj_name = pmap.get(str(cur_row.get("project_id") or "").strip(), prev_item.project_name)
+                    done_item = TaskItem(
+                        conversation_id=prev_cid,
+                        title=title,
+                        state="done",
+                        project_name=proj_name,
+                        step_count=int(cur_row.get("step_count") or prev_item.step_count),
+                        last_modified_ts=lm_ts,
+                        completed_ts=cur_ts,
+                        is_unread=True,
+                        jump_title=title,
+                    )
                 self._done_items[prev_cid] = done_item
                 newly_completed.append(done_item)
 
-            # Merge newly active conversations into _active_meta
             for cid, item in current_active_map.items():
                 self._active_meta[cid] = item
 
-        # Prune done list to top MAX_DONE_ITEMS (preserving all unread completions first)
         done_sorted = sorted(
             self._done_items.values(),
             key=lambda x: (1 if x.is_unread else 0, x.completed_ts or x.last_modified_ts),
@@ -505,7 +701,9 @@ class TaskMonitorEngine:
         )
         return self._last_snapshot
 
-    def _query_summaries_readonly(self) -> list[dict[str, Any]] | None:
+    def _query_summaries_and_parents_readonly(
+        self,
+    ) -> tuple[list[dict[str, Any]] | None, list[tuple[str, str]] | None]:
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=1.5)
@@ -525,9 +723,15 @@ class TaskMonitorEngine:
                 ORDER BY last_modified_time DESC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            sq_pairs: list[tuple[str, str]] = []
+            try:
+                for pr in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
+                    sq_pairs.append((str(pr[0]), str(pr[1])))
+            except Exception:
+                pass
+            return [dict(r) for r in rows], sq_pairs
         except Exception:
-            return None
+            return None, None
         finally:
             if conn is not None:
                 try:
@@ -565,7 +769,7 @@ class TaskMonitorEngine:
 
 
 # ---------------------------------------------------------------------------
-# 3. Zero-Coordinate Conversation Jump Helper (Reuses branch_conversation or Built-in)
+# 3. Zero-Coordinate Conversation Jump Helper
 # ---------------------------------------------------------------------------
 def _find_branch_module():
     candidates = [
@@ -587,10 +791,6 @@ def _find_branch_module():
 
 
 def jump_to_conversation(title: str, cid: str) -> bool:
-    """
-    Bring Antigravity to foreground and open the target conversation using the
-    zero-coordinate Ctrl+K / Cmd+K Conversations Picker flow.
-    """
     query = (title or "").strip()
     if not query:
         return False
@@ -600,7 +800,6 @@ def jump_to_conversation(title: str, cid: str) -> bool:
             return bool(bc.auto_open_in_antigravity(query, surface="app", new_cid=cid))
         except Exception:
             pass
-    # Minimal standalone fallback if branch_conversation module is not installed
     return _standalone_jump_ctrl_k(query)
 
 
@@ -609,9 +808,7 @@ def _standalone_jump_ctrl_k(query: str) -> bool:
         try:
             subprocess.run(
                 ["osascript", "-e", 'tell application "Antigravity" to activate'],
-                capture_output=True,
-                timeout=2.5,
-                check=False,
+                capture_output=True, timeout=2.5, check=False,
             )
             prev_clip: bytes | None = None
             if shutil.which("pbpaste"):
@@ -633,9 +830,7 @@ def _standalone_jump_ctrl_k(query: str) -> bool:
                         "-e", "delay 0.55",
                         "-e", 'tell application "System Events" to key code 36',
                     ],
-                    capture_output=True,
-                    timeout=5.5,
-                    check=False,
+                    capture_output=True, timeout=5.5, check=False,
                 )
                 return nav.returncode == 0
             finally:
@@ -650,10 +845,7 @@ def _standalone_jump_ctrl_k(query: str) -> bool:
         try:
             out = subprocess.run(
                 ["xdotool", "search", "--onlyvisible", "--class", "antigravity"],
-                capture_output=True,
-                text=True,
-                timeout=2.5,
-                check=False,
+                capture_output=True, text=True, timeout=2.5, check=False,
             )
             wids = [w.strip() for w in (out.stdout or "").splitlines() if w.strip().isdigit()]
             if not wids:
@@ -696,7 +888,6 @@ def _standalone_jump_ctrl_k(query: str) -> bool:
     if sys.platform != "win32":
         return False
 
-    # Standalone Windows zero-coord Ctrl+K fallback (when Module 3 is not installed)
     import ctypes
     from ctypes import wintypes
 
@@ -812,7 +1003,7 @@ def _standalone_jump_ctrl_k(query: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 4. Persistent Window Geometry & Theme State
+# 4. Persistent State
 # ---------------------------------------------------------------------------
 def load_ui_state() -> dict[str, Any]:
     if STATE_FILE.is_file():
@@ -834,7 +1025,7 @@ def save_ui_state(state: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Platform Native Window Styling & Single-Instance IPC
+# 5. Native Zero-Taskbar Floating Styling & Single-Instance IPC
 # ---------------------------------------------------------------------------
 def _attach_win32_default_desktop() -> None:
     if sys.platform != "win32":
@@ -871,25 +1062,29 @@ def _enable_win32_dpi_awareness() -> None:
             pass
 
 
-def _apply_native_floating_style(win: Any, *, rounded: bool = True, no_activate: bool = True) -> None:
-    """Apply OS-native always-on-top, non-activating, rounded floating window styles."""
+def _prepare_hidden_toolwindow(win: Any, *, rounded: bool = True, no_activate: bool = True) -> int:
+    """
+    Configure a WITHDRAWN Tk Toplevel as a true zero-taskbar, non-activating,
+    Win11-rounded topmost tool window BEFORE it is ever shown on screen.
+    """
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
     if sys.platform == "win32":
+        try:
+            win.attributes("-toolwindow", True)
+        except Exception:
+            pass
         try:
             import ctypes
             from ctypes import wintypes
 
             win.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-            if not hwnd:
-                return
             u32 = ctypes.windll.user32
             dwmapi = ctypes.windll.dwmapi
-            GWL_EXSTYLE = -20
-            WS_EX_TOOLWINDOW = 0x00000080
-            WS_EX_TOPMOST = 0x00000008
-            WS_EX_NOACTIVATE = 0x08000000
-            WS_EX_APPWINDOW = 0x00040000
-
+            u32.GetParent.argtypes = [wintypes.HWND]
+            u32.GetParent.restype = wintypes.HWND
+            u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u32.GetAncestor.restype = wintypes.HWND
             u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
             u32.GetWindowLongW.restype = ctypes.c_long
             u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
@@ -899,36 +1094,38 @@ def _apply_native_floating_style(win: Any, *, rounded: bool = True, no_activate:
                 ctypes.c_int, ctypes.c_int, wintypes.UINT,
             ]
 
-            ex = u32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            ex = (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & (~WS_EX_APPWINDOW)
-            if no_activate:
-                ex |= WS_EX_NOACTIVATE
-            u32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+            raw_id = int(win.winfo_id())
+            root_id = int(u32.GetAncestor(raw_id, 2) or 0)  # GA_ROOT = 2
+            parent_id = int(u32.GetParent(raw_id) or 0)
+            hwnds = {h for h in (raw_id, root_id, parent_id) if h}
+            primary_hwnd = root_id or parent_id or raw_id
 
-            # Win11 hardware rounded corners (DWMWCP_ROUND = 2) + subtle shadow
-            if rounded:
-                DWMWA_WINDOW_CORNER_PREFERENCE = 33
-                pref = ctypes.c_int(2)
-                dwmapi.DwmSetWindowAttribute(
-                    wintypes.HWND(hwnd),
-                    wintypes.DWORD(DWMWA_WINDOW_CORNER_PREFERENCE),
-                    ctypes.byref(pref),
-                    ctypes.sizeof(pref),
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_TOPMOST = 0x00000008
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_EX_APPWINDOW = 0x00040000
+
+            for h in hwnds:
+                ex = u32.GetWindowLongW(h, GWL_EXSTYLE)
+                ex = (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & (~WS_EX_APPWINDOW)
+                if no_activate:
+                    ex |= WS_EX_NOACTIVATE
+                else:
+                    ex &= ~WS_EX_NOACTIVATE
+                u32.SetWindowLongW(h, GWL_EXSTYLE, ex)
+                if rounded:
+                    pref = ctypes.c_int(2)  # DWMWCP_ROUND
+                    dwmapi.DwmSetWindowAttribute(
+                        wintypes.HWND(h), wintypes.DWORD(33), ctypes.byref(pref), ctypes.sizeof(pref)
+                    )
+                u32.SetWindowPos(
+                    h, wintypes.HWND(-1), 0, 0, 0, 0,
+                    0x0002 | 0x0001 | 0x0010 | 0x0020,  # NOMOVE|NOSIZE|NOACTIVATE|FRAMECHANGED
                 )
-
-            # Re-apply topmost Z-order without activating
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_NOACTIVATE = 0x0010
-            SWP_FRAMECHANGED = 0x0020
-            u32.SetWindowPos(
-                hwnd,
-                wintypes.HWND(-1),  # HWND_TOPMOST
-                0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
+            return primary_hwnd
         except Exception:
-            pass
+            return 0
     elif sys.platform == "darwin":
         try:
             win.tk.call("::tk::unsupported::MacWindowStyle", "style", win._w, "floating", "noActivates")
@@ -939,10 +1136,44 @@ def _apply_native_floating_style(win: Any, *, rounded: bool = True, no_activate:
             win.wm_attributes("-type", "utility")
         except Exception:
             pass
+    return 0
+
+
+def _reveal_window_smooth(win: Any, *, no_activate: bool = True) -> None:
+    """Reveal a pre-configured hidden floating window with zero white flash and zero taskbar flash."""
+    win.deiconify()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            u32 = ctypes.windll.user32
+            u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u32.GetAncestor.restype = wintypes.HWND
+            u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.GetWindowLongW.restype = ctypes.c_long
+            u32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            u32.SetWindowLongW.restype = ctypes.c_long
+            u32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            h = int(u32.GetAncestor(int(win.winfo_id()), 2) or win.winfo_id())
+            # Re-assert WS_EX_TOOLWINDOW & WS_EX_NOACTIVATE after Tk's deiconify remap
+            ex = u32.GetWindowLongW(h, -20)
+            ex = (ex | 0x00000080 | 0x00000008) & (~0x00040000)
+            if no_activate:
+                ex |= 0x08000000
+            else:
+                ex &= ~0x08000000
+            u32.SetWindowLongW(h, -20, ex)
+            flags = 0x0002 | 0x0001 | 0x0020 | 0x0040 | (0x0010 if no_activate else 0)
+            u32.SetWindowPos(h, wintypes.HWND(-1), 0, 0, 0, 0, flags)
+        except Exception:
+            pass
 
 
 def _send_ipc_command(cmd: str) -> bool:
-    """Send 'toggle', 'show', or 'quit' to an already-running Task Monitor instance."""
     if sys.platform == "win32":
         _attach_win32_default_desktop()
         try:
@@ -957,20 +1188,23 @@ def _send_ipc_command(cmd: str) -> bool:
             hwnd = u32.FindWindowW(WIN32_IPC_CLASS, None)
             if not hwnd:
                 return False
-            msg_map = {"toggle": WM_TM_TOGGLE, "show": WM_TM_SHOW, "quit": WM_TM_QUIT}
-            msg_id = msg_map.get(cmd, WM_TM_TOGGLE)
-            return bool(u32.PostMessageW(hwnd, msg_id, 0, 0))
+            msg_map = {
+                "toggle": WM_TM_TOGGLE,
+                "show": WM_TM_SHOW,
+                "hide": WM_TM_HIDE,
+                "quit": WM_TM_QUIT,
+            }
+            return bool(u32.PostMessageW(hwnd, msg_map.get(cmd, WM_TM_TOGGLE), 0, 0))
         except Exception:
             return False
 
-    # POSIX: signal existing PID from PID_FILE
     if not PID_FILE.is_file():
         return False
     try:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
         if pid <= 0:
             return False
-        os.kill(pid, 0)  # Check alive
+        os.kill(pid, 0)
         if cmd == "quit":
             os.kill(pid, signal.SIGTERM)
         elif hasattr(signal, "SIGUSR1"):
@@ -985,7 +1219,6 @@ def _send_ipc_command(cmd: str) -> bool:
 
 
 def _start_win32_ipc_listener(on_command: Any) -> Any:
-    """Start a tiny hidden Win32 window on a daemon thread to receive --toggle / --quit IPC."""
     if sys.platform != "win32":
         return None
     import ctypes
@@ -1025,7 +1258,6 @@ def _start_win32_ipc_listener(on_command: Any) -> Any:
     user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
     user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     user32.PostQuitMessage.argtypes = [ctypes.c_int]
-    user32.DestroyWindow.argtypes = [wintypes.HWND]
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -1038,7 +1270,10 @@ def _start_win32_ipc_listener(on_command: Any) -> Any:
         if msg == WM_TM_SHOW:
             on_command("show")
             return 0
-        if msg in (WM_TM_QUIT, 0x0010):  # WM_CLOSE
+        if msg == WM_TM_HIDE:
+            on_command("hide")
+            return 0
+        if msg in (WM_TM_QUIT, 0x0010):
             on_command("quit")
             user32.PostQuitMessage(0)
             return 0
@@ -1071,7 +1306,7 @@ def _start_win32_ipc_listener(on_command: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 6. Always-On-Top Floating Pill + Expandable Task Card + 2s Toast GUI
+# 6. Zero-Taskbar, Zero-Flicker Floating Pill + Expandable Card + 2s Toast
 # ---------------------------------------------------------------------------
 THEMES = {
     "dark": {
@@ -1085,15 +1320,13 @@ THEMES = {
         "text": "#F3F4F6",
         "text_sec": "#9CA3AF",
         "text_muted": "#6B7280",
-        "running": "#38BDF8",       # Sky blue-cyan for active running
+        "running": "#38BDF8",
         "running_soft": "#0C2A3B",
-        "bg_task": "#F59E0B",       # Warm amber for background/Swarm execution
+        "bg_task": "#F59E0B",
         "bg_task_soft": "#33250B",
-        "done": "#10B981",          # Vivid emerald green highlight for completed
+        "done": "#10B981",
         "done_soft": "#0B2E24",
         "done_read": "#6B7280",
-        "badge_bg": "#1E293B",
-        "badge_fg": "#94A3B8",
         "toast_bg": "#0F1E1A",
         "toast_border": "#10B981",
         "pill_idle_dot": "#4B5563",
@@ -1116,8 +1349,6 @@ THEMES = {
         "done": "#059669",
         "done_soft": "#D1FAE5",
         "done_read": "#94A3B8",
-        "badge_bg": "#F1F5F9",
-        "badge_fg": "#475569",
         "toast_bg": "#ECFDF5",
         "toast_border": "#10B981",
         "pill_idle_dot": "#94A3B8",
@@ -1133,9 +1364,9 @@ def _truncate_text(text: str, max_chars: int) -> str:
 
 
 class FloatingTaskMonitorApp:
-    """Always-on-top compact floating pill + expandable card + 2s silent toast."""
+    """Zero-taskbar, zero-flicker compact floating pill + click-toggle card + silent 2s toast."""
 
-    def __init__(self, agy_root: Path | None = None) -> None:
+    def __init__(self, agy_root: Path | None = None, *, start_hidden: bool = False) -> None:
         import tkinter as tk
         import tkinter.font as tkfont
 
@@ -1150,12 +1381,15 @@ class FloatingTaskMonitorApp:
         if self.opacity_preset not in ("low", "medium", "high"):
             self.opacity_preset = "low"
 
+        # Keep Tk root permanently hidden so NOTHING ever creates a Taskbar button!
         self.root = tk.Tk()
-        self.root.title("Antigravity Task Monitor")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
+        self.root.withdraw()
+        if sys.platform == "win32":
+            try:
+                self.root.attributes("-toolwindow", True)
+            except Exception:
+                pass
 
-        # DPI scale factor for crisp fonts & geometry across 100%–250% scaling
         try:
             dpi = float(self.root.winfo_fpixels("1i"))
             self.scale = max(1.0, min(2.25, dpi / 96.0))
@@ -1165,31 +1399,39 @@ class FloatingTaskMonitorApp:
         self._init_fonts()
 
         self.snapshot: TaskSnapshot = self.engine.poll(force=True)
-        self.is_hidden = False
+        self.is_hidden = start_hidden
         self.is_expanded = False
         self.is_hovering = False
         self._rebuilding_card = False
-        self._last_render_key: Any = None
-        self.pulse_phase = 0
+        self._was_expanded_on_press = False
+        self._last_pill_sig: Any = None
+        self._last_card_sig: Any = None
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._did_drag = False
+        self._pill_w = 0
+        self._pill_h = self._s(24)
 
-        # Sub-windows (lazily created/managed)
+        # Build Pill as a hidden Toplevel first -> apply WS_EX_TOOLWINDOW -> then reveal!
+        self.pill_win = tk.Toplevel(self.root)
+        self.pill_win.withdraw()
+        self.pill_win.title("Antigravity Task Monitor")
+
         self.card_win: tk.Toplevel | None = None
         self.toast_win: tk.Toplevel | None = None
         self._toast_after_id: str | None = None
         self._toast_hovering = False
-        self._toast_item: TaskItem | None = None
         self._toast_queue: list[TaskItem] = []
 
-        # Build compact floating pill UI
         self._build_pill()
         self._position_pill_initial()
-        _apply_native_floating_style(self.root, rounded=True, no_activate=True)
-        self._render_pill()
+        _prepare_hidden_toolwindow(self.pill_win, rounded=True, no_activate=True)
+        self._render_pill(force=True)
         self._update_pill_alpha()
 
-        # Start Win32 IPC / POSIX signal handlers for `--toggle` and `--quit`
+        if not self.is_hidden:
+            _reveal_window_smooth(self.pill_win, no_activate=True)
+
+        # Win32 IPC / POSIX signal handlers
         self._ipc_holder = None
         if sys.platform == "win32":
             self._ipc_holder = _start_win32_ipc_listener(self._schedule_ipc_cmd)
@@ -1203,9 +1445,9 @@ class FloatingTaskMonitorApp:
                 signal.signal(signal.SIGUSR1, lambda *_: self._schedule_ipc_cmd("toggle"))
             signal.signal(signal.SIGTERM, lambda *_: self._schedule_ipc_cmd("quit"))
 
-        # Start periodic non-blocking polling & gentle pulse loop
+        self._last_card_sig = self._snapshot_card_sig(self.snapshot)
+        # Single calm polling loop (no 650ms pulse repaint -> literally 0 flicker!)
         self.root.after(int(POLL_INTERVAL_SEC * 1000), self._poll_tick)
-        self.root.after(450, self._pulse_tick)
 
     def _s(self, px: float) -> int:
         return max(1, int(round(px * self.scale)))
@@ -1221,7 +1463,6 @@ class FloatingTaskMonitorApp:
             fam = "PingFang SC"
         else:
             fam = "Noto Sans CJK SC"
-        # Use negative pixel sizes scaled cleanly by `self.scale` so HiDPI never double-scales fonts
         self.f_pill = self.tkfont.Font(family=fam, size=-self._s(11.0), weight="bold")
         self.f_pill_sm = self.tkfont.Font(family=fam, size=-self._s(10.0), weight="bold")
         self.f_hdr = self.tkfont.Font(family=fam, size=-self._s(12.0), weight="bold")
@@ -1233,8 +1474,9 @@ class FloatingTaskMonitorApp:
 
     def _build_pill(self) -> None:
         tk = self.tk
+        self.pill_win.configure(bg=self.c["bg"])
         self.pill_canvas = tk.Canvas(
-            self.root,
+            self.pill_win,
             highlightthickness=0,
             bd=0,
             bg=self.c["bg"],
@@ -1252,14 +1494,13 @@ class FloatingTaskMonitorApp:
         self.pill_canvas.bind("<Leave>", self._on_pill_leave)
 
     def _get_screen_work_area(self) -> tuple[int, int, int, int]:
-        """Return (left, top, right, bottom) usable desktop work area (excluding Windows taskbar)."""
         if sys.platform == "win32":
             try:
                 import ctypes
                 from ctypes import wintypes
 
                 rc = wintypes.RECT()
-                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):  # SPI_GETWORKAREA
+                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
                     return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
             except Exception:
                 pass
@@ -1269,52 +1510,58 @@ class FloatingTaskMonitorApp:
 
     def _position_pill_initial(self) -> None:
         wl, wt, wr, wb = self._get_screen_work_area()
-        pill_w = self._s(128)
-        pill_h = self._s(24)
+        pill_w = self._s(116)
+        pill_h = self._pill_h
+        self._pill_w = pill_w
         saved_x = self.ui_state.get("x")
         saved_y = self.ui_state.get("y")
         if isinstance(saved_x, int) and isinstance(saved_y, int):
             x = max(wl + self._s(6), min(saved_x, wr - pill_w - self._s(6)))
             y = max(wt + self._s(6), min(saved_y, wb - pill_h - self._s(6)))
         else:
-            # Default cleanly to bottom-right corner above the taskbar
             x = wr - pill_w - self._s(12)
             y = wb - pill_h - self._s(10)
-        self.root.geometry(f"{pill_w}x{pill_h}+{x}+{y}")
+        self.pill_win.geometry(f"{pill_w}x{pill_h}+{x}+{y}")
 
-    def _clamp_pill_to_screen(self, new_w: int, new_h: int) -> None:
+    def _resize_pill_if_needed(self, target_w: int, target_h: int) -> None:
+        if abs(self._pill_w - target_w) <= 2 and self._pill_h == target_h:
+            return
         wl, wt, wr, wb = self._get_screen_work_area()
-        cur_x = self.root.winfo_x()
-        cur_y = self.root.winfo_y()
-        cur_w = self.root.winfo_width() or new_w
-        # Keep right-edge anchored when pill sits on the right half of the screen
-        if cur_x + cur_w / 2 > (wl + wr) / 2:
-            x = cur_x + (cur_w - new_w)
+        cur_x = self.pill_win.winfo_x()
+        cur_y = self.pill_win.winfo_y()
+        old_w = self._pill_w or target_w
+        if cur_x + old_w / 2 > (wl + wr) / 2:
+            x = cur_x + (old_w - target_w)
         else:
             x = cur_x
-        x = max(wl + self._s(8), min(x, wr - new_w - self._s(8)))
-        y = max(wt + self._s(8), min(cur_y, wb - new_h - self._s(8)))
-        self.root.geometry(f"{new_w}x{new_h}+{x}+{y}")
+        x = max(wl + self._s(6), min(x, wr - target_w - self._s(6)))
+        y = max(wt + self._s(6), min(cur_y, wb - target_h - self._s(6)))
+        self._pill_w = target_w
+        self._pill_h = target_h
+        self.pill_win.geometry(f"{target_w}x{target_h}+{x}+{y}")
 
-    def _render_pill(self) -> None:
-        c = self.c
-        cv = self.pill_canvas
-        cv.configure(bg=c["bg"])
-        cv.delete("all")
-
+    def _render_pill(self, *, force: bool = False) -> None:
         n_run = len(self.snapshot.running)
         n_bg = len(self.snapshot.background)
         n_unread = self.snapshot.unread_done_count
+        pill_sig = (n_run, n_bg, n_unread, self.is_expanded, self.theme_name)
+        if not force and pill_sig == self._last_pill_sig:
+            return
+        self._last_pill_sig = pill_sig
+
+        c = self.c
+        cv = self.pill_canvas
+        self.pill_win.configure(bg=c["bg"])
+        cv.configure(bg=c["bg"])
+
         has_active = (n_run + n_bg) > 0
         has_unread = n_unread > 0
-
         pad_x = self._s(8)
         h = self._s(24)
         cy = h // 2
         dot_r = self._s(3.2)
 
-        # Build compact pill segments so the capsule stays sleek and unobtrusive
-        segments: list[tuple[str, str, str, bool]] = []  # (kind, text, color, is_badge)
+        segments: list[tuple[str, str, str, bool]] = []
         if n_run > 0:
             segments.append(("run", f"{n_run} 运行", c["running"], False))
         if n_bg > 0:
@@ -1324,46 +1571,38 @@ class FloatingTaskMonitorApp:
         if not segments:
             segments.append(("idle", "空闲", c["text_sec"], False))
 
-        # Measure total width tightly
-        x = pad_x + self._s(8) + self._s(6)
+        x = pad_x + self._s(14)
         for idx, (_kind, text, _col, is_badge) in enumerate(segments):
             if idx > 0:
                 x += self._s(9)
             tw = self.f_pill_sm.measure(text) if is_badge else self.f_pill.measure(text)
-            if is_badge:
-                x += tw + self._s(10)
-            else:
-                x += tw
-        x += self._s(7) + self._s(8) + pad_x
+            x += (tw + self._s(10)) if is_badge else tw
+        x += self._s(15) + pad_x
         w = max(self._s(72), x)
 
-        cur_w = self.root.winfo_width()
-        cur_h = self.root.winfo_height()
-        if abs(cur_w - w) > 2 or abs(cur_h - h) > 2:
-            self._clamp_pill_to_screen(w, h)
+        # Draw new elements BEFORE deleting old ones (double-layer swap prevents empty-frame flicker!)
+        old_items = list(cv.find_all())
+        self._resize_pill_if_needed(w, h)
 
-        # Crisp hairline border (highlights emerald green when unread completions exist)
         border_col = c["border_unread"] if has_unread else c["border"]
         bw = self._s(1.2) if has_unread else 1
         cv.create_rectangle(
             bw // 2, bw // 2, w - 1 - bw // 2, h - 1 - bw // 2,
-            outline=border_col,
-            width=bw,
-            fill=c["bg"],
+            outline=border_col, width=bw, fill=c["bg"],
         )
 
-        # Leading status indicator dot (green highlight when unread done, gentle pulse when active)
+        # Steady, non-blinking status indicator dot
         dx = pad_x + self._s(4)
         if has_unread:
-            halo_r = dot_r + self._s(2.4 if (self.pulse_phase % 2 == 0) else 1.5)
+            halo_r = dot_r + self._s(2.0)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["done_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["done"], outline="")
         elif n_run > 0:
-            halo_r = dot_r + self._s(2.2 if (self.pulse_phase % 2 == 0) else 1.1)
+            halo_r = dot_r + self._s(1.8)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["running_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["running"], outline="")
         elif n_bg > 0:
-            halo_r = dot_r + self._s(2.0 if (self.pulse_phase % 2 == 0) else 1.0)
+            halo_r = dot_r + self._s(1.8)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["bg_task_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["bg_task"], outline="")
         else:
@@ -1381,9 +1620,7 @@ class FloatingTaskMonitorApp:
                 y0 = cy - bh_pill // 2
                 y1 = y0 + bh_pill
                 self._draw_round_rect(cv, cx, y0, cx + bw_pill, y1, r=self._s(7), fill=c["done_soft"], outline=c["done"])
-                cv.create_text(
-                    cx + bw_pill // 2, cy, text=text, fill=c["done"], font=self.f_pill_sm, anchor="center"
-                )
+                cv.create_text(cx + bw_pill // 2, cy, text=text, fill=c["done"], font=self.f_pill_sm, anchor="center")
                 cx += bw_pill
             else:
                 tw = self.f_pill.measure(text)
@@ -1391,23 +1628,19 @@ class FloatingTaskMonitorApp:
                 cv.create_text(cx, cy, text=text, fill=fg, font=self.f_pill, anchor="w")
                 cx += tw
 
-        # Trailing chevron indicating expand/collapse state
         chev = "▴" if self.is_expanded else "▾"
         cv.create_text(w - pad_x - self._s(3), cy, text=chev, fill=c["text_muted"], font=self.f_pill_sm, anchor="center")
+
+        for oid in old_items:
+            cv.delete(oid)
 
     @staticmethod
     def _draw_round_rect(cv: Any, x1: int, y1: int, x2: int, y2: int, r: int, **kwargs: Any) -> int:
         r = min(r, max(1, (x2 - x1) // 2), max(1, (y2 - y1) // 2))
         pts = [
-            x1 + r, y1,
-            x2 - r, y1,
-            x2, y1, x2, y1 + r,
-            x2, y2 - r,
-            x2, y2, x2 - r, y2,
-            x1 + r, y2,
-            x1, y2, x1, y2 - r,
-            x1, y1 + r,
-            x1, y1, x1 + r, y1,
+            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1, x1 + r, y1,
         ]
         return cv.create_polygon(pts, smooth=True, **kwargs)
 
@@ -1431,11 +1664,11 @@ class FloatingTaskMonitorApp:
         else:
             alpha = p["idle"]
         try:
-            self.root.attributes("-alpha", alpha)
+            self.pill_win.attributes("-alpha", alpha)
         except Exception:
             pass
 
-    # ---- Pill Mouse Events (Drag vs Click + Context Menu) -----------------
+    # ---- Pill Mouse Events (Deterministic Click-Toggle vs Drag) -----------
     def _on_pill_enter(self, _e: Any = None) -> None:
         self.is_hovering = True
         self._update_pill_alpha()
@@ -1445,7 +1678,9 @@ class FloatingTaskMonitorApp:
         self._update_pill_alpha()
 
     def _on_pill_press(self, event: Any) -> None:
-        self._drag_origin = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
+        # Snapshot expanded state BEFORE any FocusOut can race with the click!
+        self._was_expanded_on_press = self.is_expanded
+        self._drag_origin = (event.x_root, event.y_root, self.pill_win.winfo_x(), self.pill_win.winfo_y())
         self._did_drag = False
 
     def _on_pill_drag(self, event: Any) -> None:
@@ -1459,28 +1694,32 @@ class FloatingTaskMonitorApp:
             if self.is_expanded:
                 self._close_card()
             wl, wt, wr, wb = self._get_screen_work_area()
-            w = self.root.winfo_width()
-            h = self.root.winfo_height()
+            w = self._pill_w or self.pill_win.winfo_width()
+            h = self._pill_h or self.pill_win.winfo_height()
             nx = max(wl + 4, min(wx + dx, wr - w - 4))
             ny = max(wt + 4, min(wy + dy, wb - h - 4))
-            self.root.geometry(f"+{nx}+{ny}")
+            self.pill_win.geometry(f"+{nx}+{ny}")
             if self.toast_win is not None:
                 self._position_toast_near_pill()
 
     def _on_pill_release(self, _event: Any) -> None:
         if self._did_drag:
-            self.ui_state["x"] = int(self.root.winfo_x())
-            self.ui_state["y"] = int(self.root.winfo_y())
+            self.ui_state["x"] = int(self.pill_win.winfo_x())
+            self.ui_state["y"] = int(self.pill_win.winfo_y())
             save_ui_state(self.ui_state)
         else:
-            self._toggle_card()
+            # Deterministic toggle: if expanded when clicked -> collapse; else -> expand!
+            if self._was_expanded_on_press:
+                self._close_card()
+            else:
+                self._open_card()
         self._drag_origin = None
         self._did_drag = False
 
     def _on_pill_right_click(self, event: Any) -> None:
         tk = self.tk
-        menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label="展开 / 收起任务列表", command=self._toggle_card)
+        menu = tk.Menu(self.pill_win, tearoff=0)
+        menu.add_command(label="折叠任务列表" if self.is_expanded else "展开任务列表", command=self._toggle_card)
         if self.snapshot.unread_done_count > 0:
             menu.add_command(label="全部标为已读", command=self._on_mark_all_read)
         menu.add_separator()
@@ -1495,9 +1734,8 @@ class FloatingTaskMonitorApp:
             op_menu.add_command(label=f"{mark}{lbl}", command=lambda k=key: self._set_opacity_preset(k))
         menu.add_cascade(label="调整透明度", menu=op_menu)
         menu.add_command(label="重置浮窗到右下角", command=self._reset_position)
-        menu.add_command(label="暂时隐藏浮窗（可在托盘恢复）", command=self._hide_hud)
         menu.add_separator()
-        menu.add_command(label="退出任务监控", command=self._quit_app)
+        menu.add_command(label="关闭浮窗（托盘右键可重开）", command=self._hide_hud)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1510,7 +1748,7 @@ class FloatingTaskMonitorApp:
         self.theme_name = theme_name
         self.ui_state["theme"] = theme_name
         save_ui_state(self.ui_state)
-        self._render_pill()
+        self._render_pill(force=True)
         if self.is_expanded:
             self._render_card_contents()
 
@@ -1530,58 +1768,77 @@ class FloatingTaskMonitorApp:
         self.ui_state.pop("y", None)
         save_ui_state(self.ui_state)
         wl, wt, wr, wb = self._get_screen_work_area()
-        w = self.root.winfo_width() or self._s(128)
-        h = self.root.winfo_height() or self._s(24)
+        w = self._pill_w or self._s(116)
+        h = self._pill_h or self._s(24)
         x = wr - w - self._s(12)
         y = wb - h - self._s(10)
-        self.root.geometry(f"+{x}+{y}")
+        self.pill_win.geometry(f"+{x}+{y}")
         if self.is_expanded:
             self._position_card_near_pill()
 
     def _on_mark_all_read(self) -> None:
         self.engine.mark_all_read()
-        self._render_pill()
+        self._render_pill(force=True)
         self._update_pill_alpha()
         if self.is_expanded:
             self._render_card_contents()
 
-    # ---- Expandable Task Card ---------------------------------------------
+    # ---- Expandable Task Card (Zero Flash, Click-Toggle Safe) -------------
     def _toggle_card(self) -> None:
         if self.is_expanded:
             self._close_card()
         else:
             self._open_card()
 
+    def _pointer_inside_pill(self) -> bool:
+        try:
+            px, py = self.root.winfo_pointerxy()
+            rx = self.pill_win.winfo_rootx()
+            ry = self.pill_win.winfo_rooty()
+            rw = self.pill_win.winfo_width()
+            rh = self.pill_win.winfo_height()
+            return (rx <= px <= rx + rw) and (ry <= py <= ry + rh)
+        except Exception:
+            return False
+
     def _open_card(self) -> None:
         self._dismiss_toast()
         self.is_expanded = True
-        self._render_pill()
+        self._render_pill(force=True)
         self._update_pill_alpha()
 
         tk = self.tk
         if self.card_win is None or not self.card_win.winfo_exists():
             self.card_win = tk.Toplevel(self.root)
-            self.card_win.overrideredirect(True)
-            self.card_win.attributes("-topmost", True)
+            self.card_win.withdraw()  # Hidden until fully built & styled (0 flash, 0 taskbar!)
             self.card_win.bind("<Escape>", lambda _e: self._close_card())
             self.card_win.bind("<FocusOut>", self._on_card_focus_out)
+
         self._render_card_contents()
-        self.card_win.deiconify()
         self._position_card_near_pill()
-        _apply_native_floating_style(self.card_win, rounded=True, no_activate=False)
+        _prepare_hidden_toolwindow(self.card_win, rounded=True, no_activate=False)
         card_alpha = 0.88 if self.opacity_preset == "low" else (0.93 if self.opacity_preset == "medium" else 0.97)
         try:
             self.card_win.attributes("-alpha", card_alpha)
+        except Exception:
+            pass
+        _reveal_window_smooth(self.card_win, no_activate=False)
+        try:
             self.card_win.focus_force()
         except Exception:
             pass
 
     def _on_card_focus_out(self, _e: Any = None) -> None:
-        if self._rebuilding_card:
+        if self._rebuilding_card or not self.is_expanded:
             return
-        # Collapse cleanly when user clicks away from the expanded card
+        # If user clicked the pill itself, let pill's click handler collapse deterministically!
+        if self._pointer_inside_pill():
+            return
+
         def _check() -> None:
             if self._rebuilding_card or not self.is_expanded or self.card_win is None:
+                return
+            if self._pointer_inside_pill():
                 return
             try:
                 focused = self.root.focus_get()
@@ -1590,16 +1847,18 @@ class FloatingTaskMonitorApp:
             except Exception:
                 self._close_card()
 
-        self.root.after(150, _check)
+        self.root.after(140, _check)
 
     def _close_card(self) -> None:
+        if not self.is_expanded and (self.card_win is None or not self.card_win.winfo_viewable()):
+            return
         self.is_expanded = False
         if self.card_win is not None:
             try:
                 self.card_win.withdraw()
             except Exception:
                 pass
-        self._render_pill()
+        self._render_pill(force=True)
         self._update_pill_alpha()
 
     def _render_card_contents(self) -> None:
@@ -1623,7 +1882,6 @@ class FloatingTaskMonitorApp:
         outer = tk.Frame(self.card_win, bg=c["card_bg"], bd=0)
         outer.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Header
         hdr = tk.Frame(outer, bg=c["card_bg"])
         hdr.pack(fill="x", padx=self._s(10), pady=(self._s(7), self._s(6)))
         tk.Label(hdr, text="Antigravity 任务监控", font=self.f_hdr, fg=c["text"], bg=c["card_bg"]).pack(side="left")
@@ -1642,7 +1900,6 @@ class FloatingTaskMonitorApp:
 
         tk.Frame(outer, bg=c["divider"], height=1).pack(fill="x")
 
-        # Scrollable body
         body_holder = tk.Frame(outer, bg=c["card_bg"])
         body_holder.pack(fill="both", expand=True)
 
@@ -1683,12 +1940,11 @@ class FloatingTaskMonitorApp:
                 pady=self._s(18),
             ).pack(fill="x")
 
-        # Subtle footer
         tk.Frame(outer, bg=c["divider"], height=1).pack(fill="x")
         ftr = tk.Frame(outer, bg=c["card_bg"])
         ftr.pack(fill="x", padx=self._s(10), pady=(self._s(4), self._s(5)))
         tk.Label(
-            ftr, text="点击直达 · 右键胶囊设置", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"]
+            ftr, text="点击直达 · 含主会话/Swarm/侧边聊天", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"]
         ).pack(side="left")
 
         inner.update_idletasks()
@@ -1718,10 +1974,8 @@ class FloatingTaskMonitorApp:
         row = tk.Frame(parent, bg=row_bg, cursor="hand2")
         row.pack(fill="x", padx=self._s(8), pady=self._s(2))
 
-        # Status dot / left accent
         dot_color = c["done"] if is_unread_done else (c["done_read"] if item.state == "done" else accent)
-        bar = tk.Frame(row, bg=dot_color, width=self._s(2.5))
-        bar.pack(side="left", fill="y")
+        tk.Frame(row, bg=dot_color, width=self._s(2.5)).pack(side="left", fill="y")
 
         content = tk.Frame(row, bg=row_bg)
         content.pack(side="left", fill="both", expand=True, padx=self._s(7), pady=self._s(4.5))
@@ -1729,12 +1983,8 @@ class FloatingTaskMonitorApp:
         top_line = tk.Frame(content, bg=row_bg)
         top_line.pack(fill="x")
         title_lbl = tk.Label(
-            top_line,
-            text=_truncate_text(item.title, 20),
-            font=self.f_title,
-            fg=c["text"],
-            bg=row_bg,
-            anchor="w",
+            top_line, text=_truncate_text(item.title, 20),
+            font=self.f_title, fg=c["text"], bg=row_bg, anchor="w",
         )
         title_lbl.pack(side="left", fill="x", expand=True)
 
@@ -1744,17 +1994,15 @@ class FloatingTaskMonitorApp:
             else format_relative_time(item.last_modified_ts, now)
         )
         time_lbl = tk.Label(
-            top_line,
-            text=time_str,
-            font=self.f_sub,
-            fg=c["done"] if is_unread_done else c["text_muted"],
-            bg=row_bg,
+            top_line, text=time_str, font=self.f_sub,
+            fg=c["done"] if is_unread_done else c["text_muted"], bg=row_bg,
         )
         time_lbl.pack(side="right", padx=(self._s(6), 0))
 
-        # Metadata subtitle line
         meta_parts: list[str] = []
-        if item.project_name:
+        if item.is_side_question and item.parent_title:
+            meta_parts.append(f"主会话: {_truncate_text(item.parent_title, 14)}")
+        elif item.project_name:
             meta_parts.append(item.project_name)
         if item.sub_running_count > 0:
             names_preview = ", ".join(item.sub_names[:2])
@@ -1762,7 +2010,7 @@ class FloatingTaskMonitorApp:
                 names_preview += f" 等{item.sub_running_count}个"
             meta_parts.append(f"+{item.sub_running_count} 子任务 ({names_preview})")
         elif item.state == "background":
-            meta_parts.append("后台子任务 / 进程进行中")
+            meta_parts.append("后台任务 / 子代理进行中")
         elif is_unread_done:
             meta_parts.append("刚刚运行完毕")
         elif item.step_count > 0:
@@ -1771,16 +2019,11 @@ class FloatingTaskMonitorApp:
         sub_lbl = None
         if meta_parts:
             sub_lbl = tk.Label(
-                content,
-                text=" · ".join(meta_parts),
-                font=self.f_sub,
-                fg=c["text_sec"],
-                bg=row_bg,
-                anchor="w",
+                content, text=" · ".join(meta_parts), font=self.f_sub,
+                fg=c["text_sec"], bg=row_bg, anchor="w",
             )
             sub_lbl.pack(fill="x", pady=(self._s(2), 0))
 
-        # Bind click & hover across the whole row cleanly
         widgets = [row, content, top_line, title_lbl, time_lbl] + ([sub_lbl] if sub_lbl else [])
 
         def _set_bg(bg_col: str) -> None:
@@ -1790,13 +2033,10 @@ class FloatingTaskMonitorApp:
                 except Exception:
                     pass
 
-        def _on_click(_e: Any) -> None:
-            self._on_task_clicked(item)
-
         for w in widgets:
             w.bind("<Enter>", lambda _e: _set_bg(c["surface_hover"]))
             w.bind("<Leave>", lambda _e: _set_bg(row_bg))
-            w.bind("<Button-1>", _on_click)
+            w.bind("<Button-1>", lambda _e, it=item: self._on_task_clicked(it))
 
     def _position_card_near_pill(self) -> None:
         if self.card_win is None or not self.card_win.winfo_exists():
@@ -1804,27 +2044,25 @@ class FloatingTaskMonitorApp:
         self.card_win.update_idletasks()
         cw = self.card_win.winfo_reqwidth()
         ch = self.card_win.winfo_reqheight()
-        px = self.root.winfo_x()
-        py = self.root.winfo_y()
-        pw = self.root.winfo_width()
-        ph = self.root.winfo_height()
+        px = self.pill_win.winfo_x()
+        py = self.pill_win.winfo_y()
+        pw = self._pill_w or self.pill_win.winfo_width()
+        ph = self._pill_h or self.pill_win.winfo_height()
         wl, wt, wr, wb = self._get_screen_work_area()
-        gap = self._s(8)
+        gap = self._s(6)
 
-        # Horizontal: align right edges if on right half, else align left edges
         if px + pw / 2 > (wl + wr) / 2:
             x = px + pw - cw
         else:
             x = px
-        x = max(wl + self._s(8), min(x, wr - cw - self._s(8)))
+        x = max(wl + self._s(6), min(x, wr - cw - self._s(6)))
 
-        # Vertical: open upward if enough space above pill (or pill is in bottom half), else downward
         if py - gap - ch >= wt + self._s(6):
             y = py - gap - ch
         elif py + ph + gap + ch <= wb - self._s(6):
             y = py + ph + gap
         else:
-            y = max(wt + self._s(8), wb - ch - self._s(8))
+            y = max(wt + self._s(6), wb - ch - self._s(6))
 
         self.card_win.geometry(f"{cw}x{ch}+{x}+{y}")
 
@@ -1833,17 +2071,17 @@ class FloatingTaskMonitorApp:
             self.engine.mark_read(item.conversation_id)
         self._close_card()
         self._dismiss_toast()
-        self._render_pill()
+        self._render_pill(force=True)
         self._update_pill_alpha()
 
-        # Run jump off the UI thread so the floating HUD never freezes
+        target_title = item.jump_title or item.title
         threading.Thread(
             target=jump_to_conversation,
-            args=(item.title, item.conversation_id),
+            args=(target_title, item.conversation_id),
             daemon=True,
         ).start()
 
-    # ---- 2-Second Silent Lightweight Completion Toast ---------------------
+    # ---- 2-Second Silent Lightweight Completion Toast (Zero Flash!) -------
     def _enqueue_completion_toasts(self, items: list[TaskItem]) -> None:
         if not items or self.is_hidden:
             return
@@ -1855,7 +2093,6 @@ class FloatingTaskMonitorApp:
         if not self._toast_queue or self.is_hidden:
             return
         item = self._toast_queue.pop(0)
-        self._toast_item = item
         self._toast_hovering = False
         tk = self.tk
         c = self.c
@@ -1865,30 +2102,29 @@ class FloatingTaskMonitorApp:
                 self.toast_win.destroy()
             except Exception:
                 pass
+        # Create WITHDRAWN first -> build + position + WS_EX_TOOLWINDOW -> reveal cleanly!
         self.toast_win = tk.Toplevel(self.root)
-        self.toast_win.overrideredirect(True)
-        self.toast_win.attributes("-topmost", True)
+        self.toast_win.withdraw()
         self.toast_win.configure(bg=c["toast_border"])
 
         box = tk.Frame(self.toast_win, bg=c["toast_bg"], cursor="hand2")
         box.pack(fill="both", expand=True, padx=1, pady=1)
-
-        # Emerald left accent stripe
-        tk.Frame(box, bg=c["done"], width=self._s(3)).pack(side="left", fill="y")
+        tk.Frame(box, bg=c["done"], width=self._s(2.5)).pack(side="left", fill="y")
 
         txt_box = tk.Frame(box, bg=c["toast_bg"])
         txt_box.pack(side="left", fill="both", expand=True, padx=self._s(8), pady=self._s(5))
 
         l1 = tk.Label(
-            txt_box,
-            text=f"✓ {_truncate_text(item.title, 18)}",
-            font=self.f_toast_title,
-            fg=c["text"],
-            bg=c["toast_bg"],
-            anchor="w",
+            txt_box, text=f"✓ {_truncate_text(item.title, 18)}",
+            font=self.f_toast_title, fg=c["text"], bg=c["toast_bg"], anchor="w",
         )
         l1.pack(fill="x")
-        sub_txt = f"{item.project_name} · 已运行完毕" if item.project_name else "已运行完毕（点击直达）"
+        if item.is_side_question and item.parent_title:
+            sub_txt = f"{_truncate_text(item.parent_title, 14)} · 侧边已回复"
+        elif item.project_name:
+            sub_txt = f"{item.project_name} · 已运行完毕"
+        else:
+            sub_txt = "已运行完毕（点击直达）"
         l2 = tk.Label(txt_box, text=sub_txt, font=self.f_toast_sub, fg=c["done"], bg=c["toast_bg"], anchor="w")
         l2.pack(fill="x", pady=(self._s(1), 0))
 
@@ -1898,12 +2134,13 @@ class FloatingTaskMonitorApp:
             w.bind("<Leave>", self._on_toast_leave)
 
         self._position_toast_near_pill()
-        _apply_native_floating_style(self.toast_win, rounded=True, no_activate=True)
+        _prepare_hidden_toolwindow(self.toast_win, rounded=True, no_activate=True)
         toast_alpha = 0.80 if self.opacity_preset == "low" else (0.88 if self.opacity_preset == "medium" else 0.94)
         try:
             self.toast_win.attributes("-alpha", toast_alpha)
         except Exception:
             pass
+        _reveal_window_smooth(self.toast_win, no_activate=True)
         self._schedule_toast_dismiss(TOAST_DURATION_MS)
 
     def _position_toast_near_pill(self) -> None:
@@ -1912,18 +2149,18 @@ class FloatingTaskMonitorApp:
         self.toast_win.update_idletasks()
         tw = max(self._s(176), self.toast_win.winfo_reqwidth())
         th = self.toast_win.winfo_reqheight()
-        px = self.root.winfo_x()
-        py = self.root.winfo_y()
-        pw = self.root.winfo_width()
-        ph = self.root.winfo_height()
+        px = self.pill_win.winfo_x()
+        py = self.pill_win.winfo_y()
+        pw = self._pill_w or self.pill_win.winfo_width()
+        ph = self._pill_h or self.pill_win.winfo_height()
         wl, wt, wr, wb = self._get_screen_work_area()
-        gap = self._s(8)
+        gap = self._s(6)
 
         if px + pw / 2 > (wl + wr) / 2:
             x = px + pw - tw
         else:
             x = px
-        x = max(wl + self._s(8), min(x, wr - tw - self._s(8)))
+        x = max(wl + self._s(6), min(x, wr - tw - self._s(6)))
         y = (py - gap - th) if (py - gap - th >= wt + self._s(6)) else (py + ph + gap)
         self.toast_win.geometry(f"{tw}x{th}+{x}+{y}")
 
@@ -1969,9 +2206,9 @@ class FloatingTaskMonitorApp:
             except Exception:
                 pass
             self.toast_win = None
-        self._toast_item = None
 
-    def _snapshot_render_key(self, snap: TaskSnapshot) -> Any:
+    # ---- Calm Change-Only Poll Loop (Zero Flicker) ------------------------
+    def _snapshot_card_sig(self, snap: TaskSnapshot) -> Any:
         return (
             snap.db_available,
             snap.unread_done_count,
@@ -1980,14 +2217,13 @@ class FloatingTaskMonitorApp:
             tuple((x.conversation_id, x.title, x.is_unread, int(x.completed_ts)) for x in snap.done),
         )
 
-    # ---- Background Poll & Gentle Pulse Loops -----------------------------
     def _poll_tick(self) -> None:
         try:
             snap = self.engine.poll()
             self.snapshot = snap
-            rkey = self._snapshot_render_key(snap)
-            changed = rkey != self._last_render_key
-            self._last_render_key = rkey
+            csig = self._snapshot_card_sig(snap)
+            changed = csig != self._last_card_sig
+            self._last_card_sig = csig
             if not self.is_hidden:
                 if changed:
                     self._render_pill()
@@ -1999,18 +2235,6 @@ class FloatingTaskMonitorApp:
         except Exception:
             pass
         self.root.after(int(POLL_INTERVAL_SEC * 1000), self._poll_tick)
-
-    def _pulse_tick(self) -> None:
-        if not self.is_hidden:
-            has_signal = (
-                len(self.snapshot.running) > 0
-                or len(self.snapshot.background) > 0
-                or self.snapshot.unread_done_count > 0
-            )
-            if has_signal:
-                self.pulse_phase = (self.pulse_phase + 1) % 2
-                self._render_pill()
-        self.root.after(650, self._pulse_tick)
 
     # ---- IPC Show / Hide / Quit -------------------------------------------
     def _schedule_ipc_cmd(self, cmd: str) -> None:
@@ -2024,6 +2248,8 @@ class FloatingTaskMonitorApp:
             self._quit_app()
         elif cmd == "show":
             self._show_hud()
+        elif cmd == "hide":
+            self._hide_hud()
         elif cmd == "toggle":
             if self.is_hidden:
                 self._show_hud()
@@ -2032,20 +2258,24 @@ class FloatingTaskMonitorApp:
 
     def _hide_hud(self) -> None:
         self.is_hidden = True
+        self.ui_state["enabled"] = False
+        save_ui_state(self.ui_state)
         self._close_card()
         self._dismiss_toast()
         try:
-            self.root.withdraw()
+            self.pill_win.withdraw()
         except Exception:
             pass
 
     def _show_hud(self) -> None:
         self.is_hidden = False
+        self.ui_state["enabled"] = True
+        save_ui_state(self.ui_state)
         try:
-            self.root.deiconify()
-            _apply_native_floating_style(self.root, rounded=True, no_activate=True)
-            self._render_pill()
+            _prepare_hidden_toolwindow(self.pill_win, rounded=True, no_activate=True)
+            self._render_pill(force=True)
             self._update_pill_alpha()
+            _reveal_window_smooth(self.pill_win, no_activate=True)
         except Exception:
             pass
 
@@ -2074,7 +2304,7 @@ class FloatingTaskMonitorApp:
 
 
 # ---------------------------------------------------------------------------
-# 7. CLI Entry Point (GUI + Headless `--once` / `--watch` + `--toggle` / `--quit`)
+# 7. CLI Entry Point
 # ---------------------------------------------------------------------------
 def _print_cli_snapshot(snap: TaskSnapshot, *, as_json: bool = False) -> None:
     if as_json:
@@ -2109,6 +2339,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Antigravity Always-On-Top Floating Task Monitor")
     parser.add_argument("--toggle", action="store_true", help="Toggle visibility of running HUD (or launch if not running)")
     parser.add_argument("--show", action="store_true", help="Show running HUD (or launch if not running)")
+    parser.add_argument("--hide", action="store_true", help="Hide running HUD cleanly")
     parser.add_argument("--quit", action="store_true", help="Cleanly stop running Task Monitor instance")
     parser.add_argument("--once", action="store_true", help="Print a single read-only status snapshot and exit")
     parser.add_argument("--watch", action="store_true", help="Continuously watch tasks in terminal (Headless/SSH)")
@@ -2141,6 +2372,9 @@ def main() -> int:
     if args.quit:
         _send_ipc_command("quit")
         return 0
+    if args.hide:
+        _send_ipc_command("hide")
+        return 0
 
     if args.toggle:
         if _send_ipc_command("toggle"):
@@ -2149,7 +2383,7 @@ def main() -> int:
         if _send_ipc_command("show"):
             return 0
 
-    # Single-instance guard (if already running, just bring it visible and exit cleanly)
+    # Single-instance guard
     win32_mutex = None
     if sys.platform == "win32":
         _attach_win32_default_desktop()
@@ -2163,7 +2397,7 @@ def main() -> int:
             k32.CreateMutexW.restype = wintypes.HANDLE
             k32.GetLastError.restype = wintypes.DWORD
             win32_mutex = k32.CreateMutexW(None, False, WIN32_MUTEX_NAME)
-            if win32_mutex and k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            if win32_mutex and k32.GetLastError() == 183:
                 _send_ipc_command("show")
                 return 0
         except Exception:
@@ -2176,9 +2410,15 @@ def main() -> int:
         print("[Antigravity Task Monitor] 当前为无头终端环境，请使用 `--once` 或 `--watch` 查看实时任务状态。")
         return 0
 
-    app = FloatingTaskMonitorApp(agy_root=agy_root)
+    saved_state = load_ui_state()
+    start_hidden = (not args.show and not args.toggle) and (saved_state.get("enabled") is False)
+    if args.show or args.toggle:
+        saved_state["enabled"] = True
+        save_ui_state(saved_state)
+
+    app = FloatingTaskMonitorApp(agy_root=agy_root, start_hidden=start_hidden)
     app.run()
-    _ = win32_mutex  # Keep mutex alive until exit
+    _ = win32_mutex
     return 0
 
 

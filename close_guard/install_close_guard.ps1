@@ -26,18 +26,36 @@ public static extern bool PostMessageW(System.IntPtr hWnd, uint Msg, System.IntP
         [void][CloseGuardInstaller.Win32]::PostMessageW($ExistingHwnd, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
         Start-Sleep -Milliseconds 350
     }
+    $ExistingTmHwnd = [CloseGuardInstaller.Win32]::FindWindowW("AntigravityTaskMonitorHiddenWnd", $null)
+    if ($ExistingTmHwnd -ne [System.IntPtr]::Zero) {
+        [void][CloseGuardInstaller.Win32]::PostMessageW($ExistingTmHwnd, 0x0010, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+        Start-Sleep -Milliseconds 300
+    }
 } catch {}
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -like "*antigravity_close_guard.pyw*"
+    $_.Name -match '^pythonw?\.exe$' -and ($_.CommandLine -like "*antigravity_close_guard.pyw*" -or $_.CommandLine -like "*task_monitor.py*")
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
+
+# Clean up legacy standalone Task Monitor autostart/folder if migrating from earlier split module
+try {
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AntigravityTaskMonitor" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "AntigravityTaskMonitor" -Confirm:$false -ErrorAction SilentlyContinue
+    $LegacyTmDir = Join-Path $env:USERPROFILE "mcp-gui-workspace\antigravity-task-monitor"
+    if (Test-Path $LegacyTmDir) { Remove-Item -Recurse -Force $LegacyTmDir -ErrorAction SilentlyContinue }
+} catch {}
 
 $SrcScript = Join-Path $ScriptDir "antigravity_close_guard.pyw"
 $DstScript = Join-Path $TargetDir "antigravity_close_guard.pyw"
 if ($SrcScript -ne $DstScript) {
     Copy-Item -Force $SrcScript $DstScript
+}
+$SrcTm = Join-Path $ScriptDir "task_monitor.py"
+$DstTm = Join-Path $TargetDir "task_monitor.py"
+if ((Test-Path $SrcTm) -and ($SrcTm -ne $DstTm)) {
+    Copy-Item -Force $SrcTm $DstTm
 }
 
 # Find real pythonw.exe fast (skip Microsoft Store WindowsApps execution alias stubs)
@@ -141,6 +159,7 @@ if (-not $LaunchedViaTask) {
     Start-Process -FilePath $Pythonw -ArgumentList "`"$DstScript`""
 }
 
-Write-Host "Antigravity 防误关托盘守护已安装成功，已开启登录自启并立即生效！" -ForegroundColor Green
+Write-Host "Antigravity 防误关托盘守护 + 置顶任务监控浮窗已合并安装并开启登录自启！" -ForegroundColor Green
 Write-Host " - 守护脚本路径: $DstScript"
-Write-Host " - 日常使用提示: 点击右上角 X 或按 Alt+F4 将自动隐藏到右下角托盘（若图标折叠请点右下角 ^ 箭头拖出）；右键托盘图标点击 Quit 才彻底退出。"
+Write-Host " - 任务浮窗路径: $DstTm"
+Write-Host " - 日常使用提示: 点关闭自动收进托盘；右键托盘图标可随时开关 '任务监控浮窗' 或点击 Quit 彻底退出。"

@@ -20,6 +20,15 @@ if [ ! "${SRC_PY}" -ef "${DST_PY}" ]; then
 fi
 chmod +x "${DST_PY}"
 
+SRC_TM="${SCRIPT_DIR}/task_monitor.py"
+DST_TM="${TARGET_DIR}/task_monitor.py"
+if [ -f "${SRC_TM}" ]; then
+  if [ ! "${SRC_TM}" -ef "${DST_TM}" ]; then
+    cp -f "${SRC_TM}" "${DST_TM}"
+  fi
+  chmod +x "${DST_TM}"
+fi
+
 # Deploy agy-guard persistent CLI wrapper
 cp -f "${SCRIPT_DIR}/agy_guard_cli.sh" "${LOCAL_BIN}/agy-guard"
 chmod +x "${LOCAL_BIN}/agy-guard"

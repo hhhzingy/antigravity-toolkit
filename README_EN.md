@@ -36,9 +36,8 @@ Please read https://github.com/hhhzingy/antigravity-toolkit , auto-detect my OS 
 | Module | Pain Point Solved | Core Experience | Details |
 | :--- | :--- | :--- | :--- |
 | **⚡ Faster Desktop & Browser Control**<br>`computer_use` | Blank browsers with lost logins, slow screenshots, unreadable custom apps, mouse lockouts | Controls your already-open, logged-in Chrome/Edge tabs; `~0.1s` screen vision + local OCR; **wiggle your mouse anytime to take back control** (resumes 2s after release) | [Read Guide](./computer_use/README.md) |
-| **🛡️ Close-to-Tray Guard**<br>`close_guard` | Accidentally clicking `X` or pressing `Alt+F4` and killing active AI tasks | Minimizes quietly to the system tray on `X` / `Alt+F4` (`Ctrl+Q` on Linux) so background agents stay **100% alive**; modern Win11 rounded tray flyout menu, `0.0%` idle CPU, exits only via **`Quit`** | [Read Guide](./close_guard/README.md) |
+| **🛡️ Close-to-Tray Guard + Floating Task HUD**<br>`close_guard` | Accidentally clicking `X` kills active AI tasks, or losing track of running/background/side chats in other apps | Minimizes quietly to tray keeping agents **100% alive**, plus a **zero-taskbar, zero-flicker always-on-top mini pill** tracking Running / Background / Swarm / Side Questions / Completed (green dot + silent 2s toast, click-toggle, right-click tray to hide/show) | [Read Guide](./close_guard/README.md) |
 | **🌿 Conversation Branching & Sharing**<br>`branch_conversation` | Wanting to fork from Turn K without losing history, or share a chat (and its Swarm team) with another user to continue seamlessly | Modern Studio UI (live search, project grouping, full turn preview, `~0.5s` zero-restart branching) plus cross-OS **`.agyshare`** export/import (migrates full Swarm teams, subagents & boards with automatic path & secret redaction) and Markdown handoff | [Read Guide](./branch_conversation/README.md) |
-| **🟢 Always-on-Top Task Monitor HUD**<br>`task_monitor` | Losing track of which agents are running, working in the background, or just finished while working in other apps | System-wide always-on-top floating pill showing **Running / Background / Completed** conversations (with Swarm sub-task counts), emerald highlight dot + silent 2s toast on completion, one-click jump back to any chat, `0` token cost | [Read Guide](./task_monitor/README.md) |
 
 > 💬 **Unsure about any detail or option?** Just ask your Agent directly, or open the module guide linked in the table above.
 
@@ -90,19 +89,14 @@ Every module lives inside your user home directory and can be used or removed in
 - **Everyday use**: Ask your Agent to read your open browser tabs or interact with desktop apps; **shake your mouse** anytime to take back instant control.
 - **Standalone install / uninstall**: Install via `computer_use/setup_other_device.ps1` (Win) or `computer_use/setup_linux.sh` (Linux); uninstall cleanly via `powershell -ExecutionPolicy Bypass -File .\computer_use\uninstall_computer_use.ps1` (Win) or `bash ./computer_use/uninstall_computer_use.sh` (Linux).
 
-### 🛡️ Close-to-Tray Guard (`close_guard` · [Module Guide](./close_guard/README.md))
-- **Automatic protection**: Runs silently in the background with login auto-start; clicking `X` or pressing `Alt+F4` (`Ctrl+Q` on Linux) hides Antigravity to the system tray while tasks keep running.
-- **Restore & true quit**: Left-click the Windows tray icon to restore (on Linux, click the top-bar icon -> `显示 Antigravity 窗口` or middle-click); right-click the tray icon and choose **`Quit`** to exit completely.
-- **One-command uninstall**: Windows: `powershell -ExecutionPolicy Bypass -File .\close_guard\uninstall_close_guard.ps1` · Linux: `bash ./close_guard/uninstall_close_guard.sh`.
+### 🛡️ Close-to-Tray Guard + Floating Task HUD (`close_guard` · [Module Guide](./close_guard/README.md))
+- **Automatic protection & built-in floating pill**: Runs silently in the background with login auto-start; clicking `X` or pressing `Alt+F4` (`Ctrl+Q` on Linux) hides Antigravity to tray while tasks keep running. Its built-in **zero-taskbar, low-opacity floating mini pill** monitors main conversations, Swarm/subagents, and **Side Questions** at zero token cost—click to expand/collapse, click any item to jump straight in, and right-click the tray icon to toggle **`任务监控浮窗`** or **`Quit`**.
+- **One-command uninstall**: Windows: `powershell -ExecutionPolicy Bypass -File .\close_guard\uninstall_close_guard.ps1` · macOS / Linux: `bash ./close_guard/uninstall_close_guard.sh`.
 
 ### 🌿 Conversation Branching & Cross-User Sharing (`branch_conversation` · [Module Guide](./branch_conversation/README.md))
 - **Fork a chat anytime**: Right-click the system tray icon and choose **`对话分支克隆...`** (`分支克隆对话 (Branch)...` on Linux) to open the modern Studio branch window (with live search & full turn message preview); tell your Agent *"Clone this conversation up to turn 5"*; or run `~/mcp-gui-workspace/antigravity-branch/branch_conversation.py --gui`.
 - **Share across users & OSes (with Swarm teams)**: Click **`↗ 导出分享`** / **`↙ 导入分享`** in the Studio header (or ask your Agent to export/import `.agyshare` via `share_conversation.py`) to package a conversation along with its Swarm workers, nested subagents, message board, and side questions—automatically sanitizing local paths and API keys so teammates on Windows, macOS, or Linux can import and continue chatting.
 - **One-command uninstall**: Windows: `powershell -ExecutionPolicy Bypass -File .\branch_conversation\uninstall_branch_tool.ps1` · macOS / Linux: `bash ./branch_conversation/uninstall_branch_tool.sh`.
-
-### 🟢 Always-on-Top Task Monitor HUD (`task_monitor` · [Module Guide](./task_monitor/README.md))
-- **Quiet desktop status pill**: Floats unobtrusively above all windows (draggable, remembers position, auto-dims when idle, dark/light theme); click to expand live Running / Background / Completed tasks with Swarm child counts and jump straight into any conversation via zero-coordinate `Ctrl+K` / `Cmd+K`. Newly finished tasks glow emerald on the pill with an unread counter and a silent 2-second auto-dismiss toast (no audio, zero focus steal).
-- **One-command uninstall**: Windows: `powershell -ExecutionPolicy Bypass -File .\task_monitor\uninstall_task_monitor.ps1` · macOS / Linux: `bash ./task_monitor/uninstall_task_monitor.sh`.
 
 ---
 

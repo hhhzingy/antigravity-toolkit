@@ -49,6 +49,15 @@ if [ ! "$SRC_SCRIPT" -ef "$DST_SCRIPT" ]; then
 fi
 chmod +x "$DST_SCRIPT"
 
+SRC_TM="${SCRIPT_DIR}/task_monitor.py"
+DST_TM="${TARGET_DIR}/task_monitor.py"
+if [ -f "$SRC_TM" ]; then
+  if [ ! "$SRC_TM" -ef "$DST_TM" ]; then
+    cp -f "$SRC_TM" "$DST_TM"
+  fi
+  chmod +x "$DST_TM"
+fi
+
 echo "=== [3/4] Running X11 passive-grab self-test ==="
 if [ -n "${DISPLAY:-}" ]; then
   "$PYTHON_BIN" "$DST_SCRIPT" --self-test

@@ -36,9 +36,8 @@
 | 模块 | 解决痛点 | 核心体验 | 详细说明 |
 | :--- | :--- | :--- | :--- |
 | **⚡ 桌面与浏览器极速控制**<br>`computer_use` | 新开空白浏览器丢登录、看屏慢、特殊窗口点不准、抢鼠标控制权 | 直连日常已登录 Chrome/Edge；`~0.1s` 极速看屏 + 微信/游戏本地 OCR；**晃动鼠标瞬间接管**（停手 2 秒自动恢复） | [查看详情](./computer_use/README.md) |
-| **🛡️ 防误关系统托盘守护**<br>`close_guard` | 误点右上角 `✕` 或按 `Alt+F4` 直接杀掉后台运行中的 AI 任务 | 点关闭键自动收进系统托盘，后台对话与终端任务 **100% 不断连**；配备现代圆角托盘悬浮菜单，空闲 `0.0%` CPU，仅点 `彻底退出 (Quit)` 才真正关闭 | [查看详情](./close_guard/README.md) |
+| **🛡️ 防误关托盘守护 + 置顶任务监控**<br>`close_guard` | 误点 `✕`/`Alt+F4` 杀掉后台任务，或切去干别的活时看不清哪些会话还在跑/刚跑完 | 点关闭自动收进托盘，后台任务 **100% 不断连**；内置**无任务栏、零闪烁置顶轻透明小胶囊**，实时监测**运行中 / 后台 Swarm / 侧边聊天 / 刚完成**（完成绿点高亮 + 2 秒无声轻气泡，单击展开/再点折叠，托盘右键一键显隐） | [查看详情](./close_guard/README.md) |
 | **🌿 对话分支与跨用户分享**<br>`branch_conversation` | 长对话想从中间某轮分叉探索，或想把对话连同 Swarm 团队发给其他用户无缝续聊 | 现代 Studio 风格可视化工具（搜索、按项目分组、轮次预览、`~0.5s` 免重启开分支）；支持跨系统导出/导入 **`.agyshare`** 分享包（完整迁移 Swarm 成员、子代理与讨论板，自动脱敏本机路径与 API Key）及 Markdown 交接文档 | [查看详情](./branch_conversation/README.md) |
-| **🟢 置顶任务状态悬浮监控**<br>`task_monitor` | 切去写文档、看浏览器或把窗口收进托盘时，不知道哪个 Agent 还在跑或刚跑完 | 全系统置顶极简悬浮胶囊，实时聚合展示**运行中 / 后台执行 / 刚完成**（含 Swarm 子任务数）；完成时**绿点高亮 + 数字角标 + 2 秒无声轻气泡**，点击任务直达对应对话，`0` Token 消耗 | [查看详情](./task_monitor/README.md) |
 
 > 💬 **想了解底层原理或进阶配置？** 直接问你的 Agent，或点进表格右侧的模块目录查看详情。
 
@@ -90,19 +89,16 @@ python scripts/doctor.py   # Ubuntu/Linux 若无 python 别名请运行 python3 
 - **日常体验**：直接让 Agent 查看已打开的网页或点击桌面软件；AI 操作鼠标时**轻轻晃一下鼠标**即可立即接管控制权。
 - **一键装卸**：安装运行 `computer_use/setup_other_device.ps1`（Win）或 `computer_use/setup_linux.sh`（Linux）；卸载运行 `powershell -ExecutionPolicy Bypass -File .\computer_use\uninstall_computer_use.ps1`（Win）或 `bash ./computer_use/uninstall_computer_use.sh`（Linux）。
 
-### 🛡️ 防误关系统托盘守护（`close_guard` · [模块文档](./close_guard/README.md)）
+### 🛡️ 防误关托盘守护与置顶任务监控（`close_guard` · [模块文档](./close_guard/README.md)）
 - **无感守护**：安装后自动后台运行并设为登录自启；点 `✕` 或按 `Alt+F4`（Linux 含 `Ctrl+Q`）自动隐藏到托盘，后台任务照常运行。
-- **唤回与退出**：Windows 左键单击托盘图标唤回窗口（Linux 点击顶栏图标选 `显示 Antigravity 窗口` 或按鼠标中键）；右键托盘唤起现代悬浮卡片，点 **`彻底退出 Antigravity (Quit)`** 才会真正关闭。
-- **一键卸载**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\close_guard\uninstall_close_guard.ps1`；Linux 运行 `bash ./close_guard/uninstall_close_guard.sh`。
+- **内置置顶任务小胶囊**：随守护自动启停、绝不占任务栏、零 Token 消耗；实时监测主会话、Swarm/子代理与**侧边聊天（Side Questions）**状态，单击展开/再点折叠，点击任务直达对话，完成后绿点高亮 + 弹 2 秒无声轻气泡；右键托盘图标点击 **`任务监控浮窗`** 即可随时开关，右键胶囊可调低/中/高透明度与深浅主题。
+- **唤回与退出**：Windows 左键单击托盘图标唤回窗口；右键托盘点 **`彻底退出 Antigravity (Quit)`** 才真正关闭。
+- **一键卸载**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\close_guard\uninstall_close_guard.ps1`；macOS / Linux 运行 `bash ./close_guard/uninstall_close_guard.sh`。
 
 ### 🌿 对话分支与跨用户分享（`branch_conversation` · [模块文档](./branch_conversation/README.md)）
 - **随手分叉**：右键系统托盘图标点 **`对话分支克隆...`** 打开现代 Studio 可视化窗口（支持搜索对话、查看完整轮次内容并一键跳进新对话）；或直接在聊天框对 Agent 说 *“把当前对话克隆到第 5 轮”*；也可运行 `~/mcp-gui-workspace/antigravity-branch/branch_conversation.py --gui`。
 - **跨用户分享与 Swarm 迁移**：在 Studio 窗口右上角点击 **`↗ 导出分享`** / **`↙ 导入分享`**（或直接对 AI 说 *“把当前对话导出为 .agyshare 发给同事”*），一键把主对话及关联的 `/swarm` 团队、子代理和讨论板脱敏打包，发给 Windows / macOS / Linux 上的其他 Antigravity 用户导入续聊。
 - **一键卸载**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\branch_conversation\uninstall_branch_tool.ps1`；macOS / Linux 运行 `bash ./branch_conversation/uninstall_branch_tool.sh`。
-
-### 🟢 置顶任务状态悬浮监控（`task_monitor` · [模块文档](./task_monitor/README.md)）
-- **全屏置顶胶囊**：安装后默认停靠在屏幕右下角（支持拖拽记位、空闲自动半透明、深/浅色主题切换），单击展开任务卡片查看运行中、后台执行（含 Swarm/子任务）及刚完成的会话，点击任意任务一键直达对应对话；任务结束时绿点高亮 + 弹 2 秒无声轻气泡，不抢焦点、不耗 AI 额度。
-- **托盘联动与一键卸载**：可在 `close_guard` 托盘右键菜单点击 **`任务监控浮窗`** 快速显隐；卸载运行 `powershell -ExecutionPolicy Bypass -File .\task_monitor\uninstall_task_monitor.ps1`（Win）或 `bash ./task_monitor/uninstall_task_monitor.sh`（macOS / Linux）。
 
 ---
 
