@@ -1146,6 +1146,9 @@ class FloatingTaskMonitorApp:
         self.theme_name = self.ui_state.get("theme", "dark")
         if self.theme_name not in THEMES:
             self.theme_name = "dark"
+        self.opacity_preset = self.ui_state.get("opacity", "low")
+        if self.opacity_preset not in ("low", "medium", "high"):
+            self.opacity_preset = "low"
 
         self.root = tk.Tk()
         self.root.title("Antigravity Task Monitor")
@@ -1165,6 +1168,8 @@ class FloatingTaskMonitorApp:
         self.is_hidden = False
         self.is_expanded = False
         self.is_hovering = False
+        self._rebuilding_card = False
+        self._last_render_key: Any = None
         self.pulse_phase = 0
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._did_drag = False
@@ -1216,14 +1221,15 @@ class FloatingTaskMonitorApp:
             fam = "PingFang SC"
         else:
             fam = "Noto Sans CJK SC"
-        self.f_pill = self.tkfont.Font(family=fam, size=9, weight="bold")
-        self.f_pill_sm = self.tkfont.Font(family=fam, size=8, weight="bold")
-        self.f_hdr = self.tkfont.Font(family=fam, size=10, weight="bold")
-        self.f_sec = self.tkfont.Font(family=fam, size=8, weight="bold")
-        self.f_title = self.tkfont.Font(family=fam, size=9, weight="bold")
-        self.f_sub = self.tkfont.Font(family=fam, size=8)
-        self.f_toast_title = self.tkfont.Font(family=fam, size=9, weight="bold")
-        self.f_toast_sub = self.tkfont.Font(family=fam, size=8)
+        # Use negative pixel sizes scaled cleanly by `self.scale` so HiDPI never double-scales fonts
+        self.f_pill = self.tkfont.Font(family=fam, size=-self._s(11.0), weight="bold")
+        self.f_pill_sm = self.tkfont.Font(family=fam, size=-self._s(10.0), weight="bold")
+        self.f_hdr = self.tkfont.Font(family=fam, size=-self._s(12.0), weight="bold")
+        self.f_sec = self.tkfont.Font(family=fam, size=-self._s(10.5), weight="bold")
+        self.f_title = self.tkfont.Font(family=fam, size=-self._s(11.5), weight="bold")
+        self.f_sub = self.tkfont.Font(family=fam, size=-self._s(10.0))
+        self.f_toast_title = self.tkfont.Font(family=fam, size=-self._s(11.5), weight="bold")
+        self.f_toast_sub = self.tkfont.Font(family=fam, size=-self._s(10.0))
 
     def _build_pill(self) -> None:
         tk = self.tk
@@ -1263,17 +1269,17 @@ class FloatingTaskMonitorApp:
 
     def _position_pill_initial(self) -> None:
         wl, wt, wr, wb = self._get_screen_work_area()
-        pill_w = self._s(210)
-        pill_h = self._s(36)
+        pill_w = self._s(128)
+        pill_h = self._s(24)
         saved_x = self.ui_state.get("x")
         saved_y = self.ui_state.get("y")
         if isinstance(saved_x, int) and isinstance(saved_y, int):
-            x = max(wl + self._s(8), min(saved_x, wr - pill_w - self._s(8)))
-            y = max(wt + self._s(8), min(saved_y, wb - pill_h - self._s(8)))
+            x = max(wl + self._s(6), min(saved_x, wr - pill_w - self._s(6)))
+            y = max(wt + self._s(6), min(saved_y, wb - pill_h - self._s(6)))
         else:
             # Default cleanly to bottom-right corner above the taskbar
-            x = wr - pill_w - self._s(18)
-            y = wb - pill_h - self._s(16)
+            x = wr - pill_w - self._s(12)
+            y = wb - pill_h - self._s(10)
         self.root.geometry(f"{pill_w}x{pill_h}+{x}+{y}")
 
     def _clamp_pill_to_screen(self, new_w: int, new_h: int) -> None:
@@ -1302,46 +1308,43 @@ class FloatingTaskMonitorApp:
         has_active = (n_run + n_bg) > 0
         has_unread = n_unread > 0
 
-        pad_x = self._s(12)
-        h = self._s(36)
+        pad_x = self._s(8)
+        h = self._s(24)
         cy = h // 2
-        dot_r = self._s(4.2)
+        dot_r = self._s(3.2)
 
-        # Build pill segments dynamically so width fits content tightly
+        # Build compact pill segments so the capsule stays sleek and unobtrusive
         segments: list[tuple[str, str, str, bool]] = []  # (kind, text, color, is_badge)
         if n_run > 0:
             segments.append(("run", f"{n_run} 运行", c["running"], False))
         if n_bg > 0:
             segments.append(("bg", f"{n_bg} 后台", c["bg_task"], False))
         if n_unread > 0:
-            segments.append(("done", f"✓ {n_unread}", c["done"], True))
+            segments.append(("done", f"✓{n_unread}", c["done"], True))
         if not segments:
-            segments.append(("idle", "Antigravity 空闲", c["text_sec"], False))
+            segments.append(("idle", "空闲", c["text_sec"], False))
 
-        # Measure total width cleanly
-        x = pad_x
-        # Leading status dot
-        x += self._s(10) + self._s(8)
+        # Measure total width tightly
+        x = pad_x + self._s(8) + self._s(6)
         for idx, (_kind, text, _col, is_badge) in enumerate(segments):
             if idx > 0:
-                x += self._s(12)
+                x += self._s(9)
             tw = self.f_pill_sm.measure(text) if is_badge else self.f_pill.measure(text)
             if is_badge:
-                x += tw + self._s(14)
+                x += tw + self._s(10)
             else:
                 x += tw
-        # Trailing expand chevron
-        x += self._s(10) + self._s(12) + pad_x
-        w = max(self._s(132), x)
+        x += self._s(7) + self._s(8) + pad_x
+        w = max(self._s(72), x)
 
         cur_w = self.root.winfo_width()
         cur_h = self.root.winfo_height()
         if abs(cur_w - w) > 2 or abs(cur_h - h) > 2:
             self._clamp_pill_to_screen(w, h)
 
-        # Crisp border hairline (highlights emerald green when unread completions exist!)
+        # Crisp hairline border (highlights emerald green when unread completions exist)
         border_col = c["border_unread"] if has_unread else c["border"]
-        bw = self._s(1.5) if has_unread else 1
+        bw = self._s(1.2) if has_unread else 1
         cv.create_rectangle(
             bw // 2, bw // 2, w - 1 - bw // 2, h - 1 - bw // 2,
             outline=border_col,
@@ -1349,36 +1352,35 @@ class FloatingTaskMonitorApp:
             fill=c["bg"],
         )
 
-        # Leading status indicator dot (green highlight when unread done, pulsing sky/amber when active)
-        dx = pad_x + self._s(5)
+        # Leading status indicator dot (green highlight when unread done, gentle pulse when active)
+        dx = pad_x + self._s(4)
         if has_unread:
-            # Soft outer emerald halo + bright emerald core
-            halo_r = dot_r + self._s(3.2 if (self.pulse_phase % 2 == 0) else 2.2)
+            halo_r = dot_r + self._s(2.4 if (self.pulse_phase % 2 == 0) else 1.5)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["done_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["done"], outline="")
         elif n_run > 0:
-            halo_r = dot_r + self._s(3.0 if (self.pulse_phase % 2 == 0) else 1.5)
+            halo_r = dot_r + self._s(2.2 if (self.pulse_phase % 2 == 0) else 1.1)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["running_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["running"], outline="")
         elif n_bg > 0:
-            halo_r = dot_r + self._s(2.8 if (self.pulse_phase % 2 == 0) else 1.4)
+            halo_r = dot_r + self._s(2.0 if (self.pulse_phase % 2 == 0) else 1.0)
             cv.create_oval(dx - halo_r, cy - halo_r, dx + halo_r, cy + halo_r, fill=c["bg_task_soft"], outline="")
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["bg_task"], outline="")
         else:
             cv.create_oval(dx - dot_r, cy - dot_r, dx + dot_r, cy + dot_r, fill=c["pill_idle_dot"], outline="")
 
-        cx = dx + self._s(13)
+        cx = dx + self._s(10)
         for idx, (_kind, text, col, is_badge) in enumerate(segments):
             if idx > 0:
-                cv.create_text(cx + self._s(4), cy, text="·", fill=c["text_muted"], font=self.f_pill, anchor="center")
-                cx += self._s(12)
+                cv.create_text(cx + self._s(3), cy, text="·", fill=c["text_muted"], font=self.f_pill, anchor="center")
+                cx += self._s(9)
             if is_badge:
                 tw = self.f_pill_sm.measure(text)
-                bw_pill = tw + self._s(14)
-                bh_pill = self._s(20)
+                bw_pill = tw + self._s(10)
+                bh_pill = self._s(15)
                 y0 = cy - bh_pill // 2
                 y1 = y0 + bh_pill
-                self._draw_round_rect(cv, cx, y0, cx + bw_pill, y1, r=self._s(9), fill=c["done_soft"], outline=c["done"])
+                self._draw_round_rect(cv, cx, y0, cx + bw_pill, y1, r=self._s(7), fill=c["done_soft"], outline=c["done"])
                 cv.create_text(
                     cx + bw_pill // 2, cy, text=text, fill=c["done"], font=self.f_pill_sm, anchor="center"
                 )
@@ -1391,7 +1393,7 @@ class FloatingTaskMonitorApp:
 
         # Trailing chevron indicating expand/collapse state
         chev = "▴" if self.is_expanded else "▾"
-        cv.create_text(w - pad_x - self._s(4), cy, text=chev, fill=c["text_muted"], font=self.f_pill_sm, anchor="center")
+        cv.create_text(w - pad_x - self._s(3), cy, text=chev, fill=c["text_muted"], font=self.f_pill_sm, anchor="center")
 
     @staticmethod
     def _draw_round_rect(cv: Any, x1: int, y1: int, x2: int, y2: int, r: int, **kwargs: Any) -> int:
@@ -1410,17 +1412,24 @@ class FloatingTaskMonitorApp:
         return cv.create_polygon(pts, smooth=True, **kwargs)
 
     def _update_pill_alpha(self) -> None:
-        has_signal = (
-            len(self.snapshot.running) > 0
-            or len(self.snapshot.background) > 0
-            or self.snapshot.unread_done_count > 0
-        )
-        if self.is_expanded or self.is_hovering:
-            alpha = 0.98
-        elif has_signal:
-            alpha = 0.94
+        presets = {
+            "low": {"idle": 0.36, "active": 0.58, "unread": 0.72, "hover": 0.86, "expanded": 0.90},
+            "medium": {"idle": 0.48, "active": 0.74, "unread": 0.84, "hover": 0.94, "expanded": 0.95},
+            "high": {"idle": 0.65, "active": 0.90, "unread": 0.95, "hover": 0.98, "expanded": 0.98},
+        }
+        p = presets.get(self.opacity_preset, presets["low"])
+        has_active = len(self.snapshot.running) > 0 or len(self.snapshot.background) > 0
+        has_unread = self.snapshot.unread_done_count > 0
+        if self.is_expanded:
+            alpha = p["expanded"]
+        elif self.is_hovering:
+            alpha = p["hover"]
+        elif has_unread:
+            alpha = p["unread"]
+        elif has_active:
+            alpha = p["active"]
         else:
-            alpha = 0.62
+            alpha = p["idle"]
         try:
             self.root.attributes("-alpha", alpha)
         except Exception:
@@ -1480,6 +1489,11 @@ class FloatingTaskMonitorApp:
             label="切换为浅色主题" if next_theme == "light" else "切换为深色主题",
             command=lambda: self._switch_theme(next_theme),
         )
+        op_menu = tk.Menu(menu, tearoff=0)
+        for key, lbl in (("low", "低透明度（更轻盈 · 默认）"), ("medium", "适中透明度"), ("high", "高透明度（更清晰）")):
+            mark = "✓ " if self.opacity_preset == key else "   "
+            op_menu.add_command(label=f"{mark}{lbl}", command=lambda k=key: self._set_opacity_preset(k))
+        menu.add_cascade(label="调整透明度", menu=op_menu)
         menu.add_command(label="重置浮窗到右下角", command=self._reset_position)
         menu.add_command(label="暂时隐藏浮窗（可在托盘恢复）", command=self._hide_hud)
         menu.add_separator()
@@ -1500,15 +1514,26 @@ class FloatingTaskMonitorApp:
         if self.is_expanded:
             self._render_card_contents()
 
+    def _set_opacity_preset(self, preset: str) -> None:
+        self.opacity_preset = preset
+        self.ui_state["opacity"] = preset
+        save_ui_state(self.ui_state)
+        self._update_pill_alpha()
+        if self.is_expanded and self.card_win is not None:
+            try:
+                self.card_win.attributes("-alpha", 0.88 if preset == "low" else (0.93 if preset == "medium" else 0.97))
+            except Exception:
+                pass
+
     def _reset_position(self) -> None:
         self.ui_state.pop("x", None)
         self.ui_state.pop("y", None)
         save_ui_state(self.ui_state)
         wl, wt, wr, wb = self._get_screen_work_area()
-        w = self.root.winfo_width() or self._s(200)
-        h = self.root.winfo_height() or self._s(36)
-        x = wr - w - self._s(18)
-        y = wb - h - self._s(16)
+        w = self.root.winfo_width() or self._s(128)
+        h = self.root.winfo_height() or self._s(24)
+        x = wr - w - self._s(12)
+        y = wb - h - self._s(10)
         self.root.geometry(f"+{x}+{y}")
         if self.is_expanded:
             self._position_card_near_pill()
@@ -1544,16 +1569,19 @@ class FloatingTaskMonitorApp:
         self.card_win.deiconify()
         self._position_card_near_pill()
         _apply_native_floating_style(self.card_win, rounded=True, no_activate=False)
+        card_alpha = 0.88 if self.opacity_preset == "low" else (0.93 if self.opacity_preset == "medium" else 0.97)
         try:
-            self.card_win.attributes("-alpha", 0.98)
+            self.card_win.attributes("-alpha", card_alpha)
             self.card_win.focus_force()
         except Exception:
             pass
 
     def _on_card_focus_out(self, _e: Any = None) -> None:
+        if self._rebuilding_card:
+            return
         # Collapse cleanly when user clicks away from the expanded card
         def _check() -> None:
-            if not self.is_expanded or self.card_win is None:
+            if self._rebuilding_card or not self.is_expanded or self.card_win is None:
                 return
             try:
                 focused = self.root.focus_get()
@@ -1562,7 +1590,7 @@ class FloatingTaskMonitorApp:
             except Exception:
                 self._close_card()
 
-        self.root.after(120, _check)
+        self.root.after(150, _check)
 
     def _close_card(self) -> None:
         self.is_expanded = False
@@ -1577,6 +1605,15 @@ class FloatingTaskMonitorApp:
     def _render_card_contents(self) -> None:
         if self.card_win is None or not self.card_win.winfo_exists():
             return
+        self._rebuilding_card = True
+        try:
+            self._render_card_contents_inner()
+        finally:
+            self._rebuilding_card = False
+
+    def _render_card_contents_inner(self) -> None:
+        if self.card_win is None or not self.card_win.winfo_exists():
+            return
         tk = self.tk
         c = self.c
         for child in self.card_win.winfo_children():
@@ -1588,7 +1625,7 @@ class FloatingTaskMonitorApp:
 
         # Header
         hdr = tk.Frame(outer, bg=c["card_bg"])
-        hdr.pack(fill="x", padx=self._s(12), pady=(self._s(10), self._s(8)))
+        hdr.pack(fill="x", padx=self._s(10), pady=(self._s(7), self._s(6)))
         tk.Label(hdr, text="Antigravity 任务监控", font=self.f_hdr, fg=c["text"], bg=c["card_bg"]).pack(side="left")
 
         close_lbl = tk.Label(hdr, text="✕", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"], cursor="hand2")
@@ -1598,7 +1635,7 @@ class FloatingTaskMonitorApp:
         if self.snapshot.unread_done_count > 0:
             read_btn = tk.Label(
                 hdr, text="全部已读", font=self.f_sub, fg=c["done"], bg=c["done_soft"],
-                padx=self._s(7), pady=self._s(2), cursor="hand2",
+                padx=self._s(6), pady=self._s(1), cursor="hand2",
             )
             read_btn.pack(side="right", padx=(0, self._s(4)))
             read_btn.bind("<Button-1>", lambda _e: self._on_mark_all_read())
@@ -1613,7 +1650,7 @@ class FloatingTaskMonitorApp:
         inner = tk.Frame(canvas, bg=c["card_bg"])
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
 
-        card_w = self._s(348)
+        card_w = self._s(268)
         canvas.configure(width=card_w - 2)
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
@@ -1632,7 +1669,7 @@ class FloatingTaskMonitorApp:
             if not items:
                 continue
             sec_hdr = tk.Frame(inner, bg=c["card_bg"])
-            sec_hdr.pack(fill="x", padx=self._s(12), pady=(self._s(8), self._s(4)))
+            sec_hdr.pack(fill="x", padx=self._s(10), pady=(self._s(6), self._s(3)))
             tk.Label(sec_hdr, text=f"{sec_title}  ({len(items)})", font=self.f_sec, fg=accent, bg=c["card_bg"]).pack(side="left")
 
             for item in items:
@@ -1643,21 +1680,21 @@ class FloatingTaskMonitorApp:
             empty_msg = "当前没有正在运行或近期完成的任务" if self.snapshot.db_available else "尚未检测到 Antigravity 本地会话数据库"
             tk.Label(
                 inner, text=empty_msg, font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"],
-                pady=self._s(26),
+                pady=self._s(18),
             ).pack(fill="x")
 
         # Subtle footer
         tk.Frame(outer, bg=c["divider"], height=1).pack(fill="x")
         ftr = tk.Frame(outer, bg=c["card_bg"])
-        ftr.pack(fill="x", padx=self._s(12), pady=(self._s(6), self._s(7)))
+        ftr.pack(fill="x", padx=self._s(10), pady=(self._s(4), self._s(5)))
         tk.Label(
-            ftr, text="点击任务直达对话 · 右键胶囊设置", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"]
+            ftr, text="点击直达 · 右键胶囊设置", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"]
         ).pack(side="left")
 
         inner.update_idletasks()
         req_h = inner.winfo_reqheight()
-        max_body_h = self._s(370)
-        canvas.configure(height=min(max(self._s(74), req_h + self._s(8)), max_body_h))
+        max_body_h = self._s(290)
+        canvas.configure(height=min(max(self._s(58), req_h + self._s(6)), max_body_h))
         self.card_win.update_idletasks()
         self._position_card_near_pill()
 
@@ -1679,21 +1716,21 @@ class FloatingTaskMonitorApp:
         is_unread_done = item.state == "done" and item.is_unread
         row_bg = c["done_soft"] if is_unread_done else c["surface"]
         row = tk.Frame(parent, bg=row_bg, cursor="hand2")
-        row.pack(fill="x", padx=self._s(10), pady=self._s(2.5))
+        row.pack(fill="x", padx=self._s(8), pady=self._s(2))
 
         # Status dot / left accent
         dot_color = c["done"] if is_unread_done else (c["done_read"] if item.state == "done" else accent)
-        bar = tk.Frame(row, bg=dot_color, width=self._s(3))
+        bar = tk.Frame(row, bg=dot_color, width=self._s(2.5))
         bar.pack(side="left", fill="y")
 
         content = tk.Frame(row, bg=row_bg)
-        content.pack(side="left", fill="both", expand=True, padx=self._s(9), pady=self._s(6))
+        content.pack(side="left", fill="both", expand=True, padx=self._s(7), pady=self._s(4.5))
 
         top_line = tk.Frame(content, bg=row_bg)
         top_line.pack(fill="x")
         title_lbl = tk.Label(
             top_line,
-            text=_truncate_text(item.title, 26),
+            text=_truncate_text(item.title, 20),
             font=self.f_title,
             fg=c["text"],
             bg=row_bg,
@@ -1840,18 +1877,18 @@ class FloatingTaskMonitorApp:
         tk.Frame(box, bg=c["done"], width=self._s(3)).pack(side="left", fill="y")
 
         txt_box = tk.Frame(box, bg=c["toast_bg"])
-        txt_box.pack(side="left", fill="both", expand=True, padx=self._s(10), pady=self._s(7))
+        txt_box.pack(side="left", fill="both", expand=True, padx=self._s(8), pady=self._s(5))
 
         l1 = tk.Label(
             txt_box,
-            text=f"✓  {_truncate_text(item.title, 22)}",
+            text=f"✓ {_truncate_text(item.title, 18)}",
             font=self.f_toast_title,
             fg=c["text"],
             bg=c["toast_bg"],
             anchor="w",
         )
         l1.pack(fill="x")
-        sub_txt = f"{item.project_name} · 已运行完毕（点击直达）" if item.project_name else "已运行完毕（点击直达）"
+        sub_txt = f"{item.project_name} · 已运行完毕" if item.project_name else "已运行完毕（点击直达）"
         l2 = tk.Label(txt_box, text=sub_txt, font=self.f_toast_sub, fg=c["done"], bg=c["toast_bg"], anchor="w")
         l2.pack(fill="x", pady=(self._s(1), 0))
 
@@ -1862,8 +1899,9 @@ class FloatingTaskMonitorApp:
 
         self._position_toast_near_pill()
         _apply_native_floating_style(self.toast_win, rounded=True, no_activate=True)
+        toast_alpha = 0.80 if self.opacity_preset == "low" else (0.88 if self.opacity_preset == "medium" else 0.94)
         try:
-            self.toast_win.attributes("-alpha", 0.96)
+            self.toast_win.attributes("-alpha", toast_alpha)
         except Exception:
             pass
         self._schedule_toast_dismiss(TOAST_DURATION_MS)
@@ -1872,7 +1910,7 @@ class FloatingTaskMonitorApp:
         if self.toast_win is None or not self.toast_win.winfo_exists():
             return
         self.toast_win.update_idletasks()
-        tw = max(self._s(220), self.toast_win.winfo_reqwidth())
+        tw = max(self._s(176), self.toast_win.winfo_reqwidth())
         th = self.toast_win.winfo_reqheight()
         px = self.root.winfo_x()
         py = self.root.winfo_y()
@@ -1933,16 +1971,29 @@ class FloatingTaskMonitorApp:
             self.toast_win = None
         self._toast_item = None
 
+    def _snapshot_render_key(self, snap: TaskSnapshot) -> Any:
+        return (
+            snap.db_available,
+            snap.unread_done_count,
+            tuple((x.conversation_id, x.title, x.sub_running_count, x.step_count) for x in snap.running),
+            tuple((x.conversation_id, x.title, x.sub_running_count) for x in snap.background),
+            tuple((x.conversation_id, x.title, x.is_unread, int(x.completed_ts)) for x in snap.done),
+        )
+
     # ---- Background Poll & Gentle Pulse Loops -----------------------------
     def _poll_tick(self) -> None:
         try:
             snap = self.engine.poll()
             self.snapshot = snap
+            rkey = self._snapshot_render_key(snap)
+            changed = rkey != self._last_render_key
+            self._last_render_key = rkey
             if not self.is_hidden:
-                self._render_pill()
-                self._update_pill_alpha()
-                if self.is_expanded:
-                    self._render_card_contents()
+                if changed:
+                    self._render_pill()
+                    self._update_pill_alpha()
+                    if self.is_expanded:
+                        self._render_card_contents()
                 if snap.newly_completed and not self.is_expanded:
                     self._enqueue_completion_toasts(snap.newly_completed)
         except Exception:

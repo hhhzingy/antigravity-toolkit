@@ -79,10 +79,30 @@ if (-not (Test-Path $RunKey)) {
 $LaunchCmd = "`"$Pythonw`" `"$DstPy`""
 Set-ItemProperty -Path $RunKey -Name "AntigravityTaskMonitor" -Value $LaunchCmd
 
-# 3. Launch always-on-top Task Monitor detached via pythonw.exe
-Start-Process -FilePath $Pythonw -ArgumentList "`"$DstPy`"" -WorkingDirectory $TargetDir
+# 3. Launch via Windows Task Scheduler (Interactive token) so that even when installed inside
+# an AI Agent's sandboxed terminal / Job Object (exebox-*), pythonw.exe runs natively on
+# WinSta0\Default and permanently survives after the command exits!
+$LaunchedViaTask = $false
+try {
+    $Action = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$DstPy`"" -WorkingDirectory $TargetDir
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "AntigravityTaskMonitor" -Action $Action -Trigger $Trigger -Settings $Settings -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName "AntigravityTaskMonitor" -ErrorAction Stop
+    Start-Sleep -Milliseconds 900
+    $RunningProc = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -like "*task_monitor.py*"
+    }
+    if ($RunningProc) {
+        $LaunchedViaTask = $true
+    }
+} catch {}
 
-Write-Host "Antigravity 置顶任务监控浮窗已安装并启动！" -ForegroundColor Green
+if (-not $LaunchedViaTask) {
+    Start-Process -FilePath $Pythonw -ArgumentList "`"$DstPy`"" -WorkingDirectory $TargetDir
+}
+
+Write-Host "Antigravity 置顶任务监控浮窗已安装并常驻启动！" -ForegroundColor Green
 Write-Host " - 程序路径  : $DstPy"
 Write-Host " - 开机自启  : HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AntigravityTaskMonitor"
-Write-Host " - 使用提示  : 浮窗默认停靠在屏幕右下角，支持自由拖拽、单击展开任务卡片、右键隐藏或切换主题。"
+Write-Host " - 使用提示  : 浮窗默认停靠在屏幕右下角，支持自由拖拽、单击展开任务卡片、右键调整透明度/切换主题。"

@@ -15,7 +15,10 @@ if (Test-Path $DstPy) {
     }
 }
 
-# 2. Remove logon auto-start registry entry
+# 2. Remove ScheduledTask and logon auto-start registry entry
+try {
+    Unregister-ScheduledTask -TaskName "AntigravityTaskMonitor" -Confirm:$false -ErrorAction SilentlyContinue
+} catch {}
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if (Test-Path $RunKey) {
     Remove-ItemProperty -Path $RunKey -Name "AntigravityTaskMonitor" -ErrorAction SilentlyContinue
