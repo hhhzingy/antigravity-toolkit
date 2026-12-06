@@ -57,11 +57,11 @@ function Show-Usage {
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "  .\install.ps1                       启动可视化数字菜单（默认推荐）"
     Write-Host "  .\install.ps1 -All                  一键安装全部推荐增强模块"
-    Write-Host "  .\install.ps1 -Module 1             按编号安装指定模块 (如 1, 2, 3)"
-    Write-Host "  .\install.ps1 -Module 2,3           同时安装多个指定模块"
+    Write-Host "  .\install.ps1 -Module 1             按编号安装指定模块 (如 1, 2, 3, 4)"
+    Write-Host "  .\install.ps1 -Module 2,3,4         同时安装多个指定模块"
     Write-Host "  .\install.ps1 -Doctor               运行环境与安装状态自检 (Doctor)"
     Write-Host "  .\install.ps1 -Uninstall            卸载全部已安装增强模块"
-    Write-Host "  .\install.ps1 -Uninstall -Module 2  单独卸载指定模块 (如 1, 2, 3)"
+    Write-Host "  .\install.ps1 -Uninstall -Module 4  单独卸载指定模块 (如 1, 2, 3, 4)"
     Write-Host "  .\install.ps1 -Help                 显示本帮助说明"
     Write-Host ""
 }
@@ -196,10 +196,15 @@ function Invoke-ModuleInstall {
         { $_ -in @("3", "branch_conversation", "branch-conversation", "branch") } {
             return Invoke-PowerShellScript `
                 -RelativePath "branch_conversation\install_branch_tool.ps1" `
-                -Title "[模块 3] 历史对话任意轮次分支工具 (Branch Conversation)"
+                -Title "[模块 3] 历史对话任意轮次分支与分享工具 (Branch & Share)"
+        }
+        { $_ -in @("4", "task_monitor", "task-monitor", "monitor", "hud") } {
+            return Invoke-PowerShellScript `
+                -RelativePath "task_monitor\install_task_monitor.ps1" `
+                -Title "[模块 4] 置顶任务状态悬浮监控 (Always-on-Top Task HUD)"
         }
         default {
-            Write-Host "[错误] 未知的模块标识: '$Id'。可选值为 1、2、3。" -ForegroundColor Red
+            Write-Host "[错误] 未知的模块标识: '$Id'。可选值为 1、2、3、4。" -ForegroundColor Red
             return $false
         }
     }
@@ -225,13 +230,18 @@ function Invoke-ModuleUninstall {
         { $_ -in @("3", "branch_conversation", "branch-conversation", "branch") } {
             return Invoke-PowerShellScript `
                 -RelativePath "branch_conversation\uninstall_branch_tool.ps1" `
-                -Title "卸载 [模块 3] 历史对话任意轮次分支工具 (Branch Conversation)"
+                -Title "卸载 [模块 3] 历史对话任意轮次分支与分享工具 (Branch & Share)"
+        }
+        { $_ -in @("4", "task_monitor", "task-monitor", "monitor", "hud") } {
+            return Invoke-PowerShellScript `
+                -RelativePath "task_monitor\uninstall_task_monitor.ps1" `
+                -Title "卸载 [模块 4] 置顶任务状态悬浮监控 (Task Monitor)"
         }
         { $_ -in @("all", "a") } {
             return Invoke-UninstallAll
         }
         default {
-            Write-Host "[错误] 未知的卸载模块标识: '$Id'。可选值为 1、2、3 或 all。" -ForegroundColor Red
+            Write-Host "[错误] 未知的卸载模块标识: '$Id'。可选值为 1、2、3、4 或 all。" -ForegroundColor Red
             return $false
         }
     }
@@ -243,10 +253,11 @@ function Invoke-InstallAll {
     $ok1 = Invoke-ModuleInstall -Id "1"
     $ok2 = Invoke-ModuleInstall -Id "2"
     $ok3 = Invoke-ModuleInstall -Id "3"
+    $ok4 = Invoke-ModuleInstall -Id "4"
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Cyan
-    if ($ok1 -and $ok2 -and $ok3) {
+    if ($ok1 -and $ok2 -and $ok3 -and $ok4) {
         Write-Host "全部推荐优化已安装完成！" -ForegroundColor Green
         Write-Host "温馨提示：" -ForegroundColor White
         Write-Host "  1. 打开 Chrome 访问 chrome://inspect/#remote-debugging（Edge 访问 edge://inspect/#remote-debugging）并勾选 Enable remote debugging"
@@ -255,7 +266,7 @@ function Invoke-InstallAll {
         Write-Host "部分模块未完全成功，请查看上方提示或运行 .\install.ps1 -Doctor 进行环境自检。" -ForegroundColor Yellow
     }
     Write-Host "============================================================" -ForegroundColor Cyan
-    return ($ok1 -and $ok2 -and $ok3)
+    return ($ok1 -and $ok2 -and $ok3 -and $ok4)
 }
 
 function Invoke-UninstallAll {
@@ -264,7 +275,8 @@ function Invoke-UninstallAll {
     $u1 = Invoke-ModuleUninstall -Id "1"
     $u2 = Invoke-ModuleUninstall -Id "2"
     $u3 = Invoke-ModuleUninstall -Id "3"
-    return ($u1 -and $u2 -and $u3)
+    $u4 = Invoke-ModuleUninstall -Id "4"
+    return ($u1 -and $u2 -and $u3 -and $u4)
 }
 
 function Invoke-Doctor {
@@ -295,7 +307,8 @@ function Show-UninstallMenu {
     Write-Host "  请选择要卸载的模块：" -ForegroundColor Yellow
     Write-Host "  [1] 卸载模块 1: 桌面与浏览器极速操控 (Computer Use)"
     Write-Host "  [2] 卸载模块 2: 防误关系统托盘驻留守护 (Close Guard)"
-    Write-Host "  [3] 卸载模块 3: 历史对话任意轮次分支工具 (Branch Conversation)"
+    Write-Host "  [3] 卸载模块 3: 历史对话分支与分享工具 (Branch & Share)"
+    Write-Host "  [4] 卸载模块 4: 置顶任务状态悬浮监控 (Task Monitor)"
     Write-Host "  [A] 卸载全部增强模块"
     Write-Host "  [B] 返回主菜单"
     Write-Host "----------------------------------------------------------------" -ForegroundColor DarkYellow
@@ -303,13 +316,14 @@ function Show-UninstallMenu {
     if ([Console]::IsInputRedirected) {
         $subRaw = [Console]::In.ReadLine()
     } else {
-        $subRaw = Read-Host "请输入卸载选项 [1/2/3/A/B]"
+        $subRaw = Read-Host "请输入卸载选项 [1/2/3/4/A/B]"
     }
     $subChoice = if ($null -ne $subRaw) { $subRaw.Trim().ToUpperInvariant() } else { "B" }
     switch ($subChoice) {
         "1" { [void](Invoke-ModuleUninstall -Id "1") }
         "2" { [void](Invoke-ModuleUninstall -Id "2") }
         "3" { [void](Invoke-ModuleUninstall -Id "3") }
+        "4" { [void](Invoke-ModuleUninstall -Id "4") }
         "A" { [void](Invoke-UninstallAll) }
         "B" { return }
         ""  { return }
@@ -331,8 +345,10 @@ function Show-InteractiveMenu {
         Write-Host "      直连日常已登录浏览器、0.1秒极速看屏、微信/游戏本地 OCR 与晃动鼠标接管" -ForegroundColor DarkGray
         Write-Host "  [2] 防误关系统托盘驻留守护 (Close Guard)" -ForegroundColor Green
         Write-Host "      点右上角 X 或按 Alt+F4 自动最小化到系统托盘，保护后台运行中的 AI 任务" -ForegroundColor DarkGray
-        Write-Host "  [3] 历史对话任意轮次分支工具 (Branch Conversation)" -ForegroundColor Green
-        Write-Host "      按项目分组管理对话，支持从任意历史问答节点一键分叉探索新思路" -ForegroundColor DarkGray
+        Write-Host "  [3] 历史对话分支与跨用户分享工具 (Branch & Share)" -ForegroundColor Green
+        Write-Host "      按项目分组管理对话，支持任意节点分叉及 .agyshare 跨机/Swarm 分享" -ForegroundColor DarkGray
+        Write-Host "  [4] 置顶任务状态悬浮监控 (Always-on-Top Task HUD)" -ForegroundColor Green
+        Write-Host "      桌面置顶极简胶囊实时显示运行中/后台/刚完成任务，完成绿点高亮 + 2秒静默气泡" -ForegroundColor DarkGray
         Write-Host ""
         Write-Host "  [A] 一键安装全部推荐优化" -ForegroundColor Cyan
         Write-Host "  [D] 运行环境与状态自检 (Doctor)" -ForegroundColor Yellow
@@ -346,7 +362,7 @@ function Show-InteractiveMenu {
                 break
             }
         } else {
-            $rawChoice = Read-Host "请输入选项 [1/2/3/A/D/U/Q]"
+            $rawChoice = Read-Host "请输入选项 [1/2/3/4/A/D/U/Q]"
         }
 
         $choice = if ($null -ne $rawChoice) { $rawChoice.Trim().ToUpperInvariant() } else { "Q" }
@@ -355,6 +371,7 @@ function Show-InteractiveMenu {
             "1" { [void](Invoke-ModuleInstall -Id "1") }
             "2" { [void](Invoke-ModuleInstall -Id "2") }
             "3" { [void](Invoke-ModuleInstall -Id "3") }
+            "4" { [void](Invoke-ModuleInstall -Id "4") }
             "A" { [void](Invoke-InstallAll) }
             "D" { [void](Invoke-Doctor) }
             "U" { Show-UninstallMenu }
@@ -366,7 +383,7 @@ function Show-InteractiveMenu {
                 continue
             }
             default {
-                Write-Host "[提示] 未识别的选项 '$rawChoice'，请输入 1、2、3、A、D、U 或 Q。" -ForegroundColor Yellow
+                Write-Host "[提示] 未识别的选项 '$rawChoice'，请输入 1、2、3、4、A、D、U 或 Q。" -ForegroundColor Yellow
                 continue
             }
         }

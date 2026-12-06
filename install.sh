@@ -68,11 +68,11 @@ show_usage() {
   echo -e "${C_DIM}------------------------------------------------------------${C_RESET}"
   echo "  ./install.sh                        启动可视化数字菜单（默认推荐）"
   echo "  ./install.sh --all                  一键安装全部推荐增强模块"
-  echo "  ./install.sh --module 1             按编号安装指定模块 (如 1, 2, 3)"
-  echo "  ./install.sh --module 2,3           同时安装多个指定模块"
+  echo "  ./install.sh --module 1             按编号安装指定模块 (如 1, 2, 3, 4)"
+  echo "  ./install.sh --module 2,3,4         同时安装多个指定模块"
   echo "  ./install.sh --doctor               运行环境与安装状态自检 (Doctor)"
   echo "  ./install.sh --uninstall            卸载全部已安装增强模块"
-  echo "  ./install.sh --uninstall --module 2 单独卸载指定模块 (如 1, 2, 3)"
+  echo "  ./install.sh --uninstall --module 4 单独卸载指定模块 (如 1, 2, 3, 4)"
   echo "  ./install.sh --help                 显示本帮助说明"
   echo ""
 }
@@ -138,10 +138,13 @@ install_module() {
       fi
       ;;
     3|branch_conversation|branch-conversation|branch)
-      run_shell_script "branch_conversation/install_branch_tool.sh" "[模块 3] 历史对话任意轮次分支工具 (App + IDE + agy CLI)"
+      run_shell_script "branch_conversation/install_branch_tool.sh" "[模块 3] 历史对话分支与跨用户分享工具 (App + IDE + agy CLI)"
+      ;;
+    4|task_monitor|task-monitor|monitor|hud)
+      run_shell_script "task_monitor/install_task_monitor.sh" "[模块 4] 置顶任务状态悬浮监控 (Always-on-Top Task HUD)"
       ;;
     *)
-      echo -e "${C_RED}[错误] 未知的模块标识: '${1}'。可选值为 1、2、3。${C_RESET}"
+      echo -e "${C_RED}[错误] 未知的模块标识: '${1}'。可选值为 1、2、3、4。${C_RESET}"
       return 1
       ;;
   esac
@@ -163,13 +166,16 @@ uninstall_module() {
       fi
       ;;
     3|branch_conversation|branch-conversation|branch)
-      run_shell_script "branch_conversation/uninstall_branch_tool.sh" "卸载 [模块 3] 历史对话任意轮次分支工具 (Branch Conversation)"
+      run_shell_script "branch_conversation/uninstall_branch_tool.sh" "卸载 [模块 3] 历史对话分支与跨用户分享工具 (Branch & Share)"
+      ;;
+    4|task_monitor|task-monitor|monitor|hud)
+      run_shell_script "task_monitor/uninstall_task_monitor.sh" "卸载 [模块 4] 置顶任务状态悬浮监控 (Task Monitor)"
       ;;
     all|a)
       uninstall_all
       ;;
     *)
-      echo -e "${C_RED}[错误] 未知的卸载模块标识: '${1}'。可选值为 1、2、3 或 all。${C_RESET}"
+      echo -e "${C_RED}[错误] 未知的卸载模块标识: '${1}'。可选值为 1、2、3、4 或 all。${C_RESET}"
       return 1
       ;;
   esac
@@ -183,6 +189,7 @@ install_all() {
   install_module "1" || ok=1
   install_module "2" || ok=1
   install_module "3" || ok=1
+  install_module "4" || ok=1
 
   echo ""
   echo -e "${C_CYAN}============================================================${C_RESET}"
@@ -205,6 +212,7 @@ uninstall_all() {
   uninstall_module "1" || ok=1
   uninstall_module "2" || ok=1
   uninstall_module "3" || ok=1
+  uninstall_module "4" || ok=1
   return "${ok}"
 }
 
@@ -236,13 +244,14 @@ uninstall_menu() {
   echo -e "  ${C_YELLOW}请选择要卸载的模块：${C_RESET}"
   echo "  [1] 卸载模块 1: 桌面与浏览器极速操控 (Computer Use)"
   echo "  [2] 卸载模块 2: 防误关后台驻留守护 (Close Guard / agy-guard)"
-  echo "  [3] 卸载模块 3: 历史对话任意轮次分支工具 (Branch Conversation)"
+  echo "  [3] 卸载模块 3: 历史对话分支与分享工具 (Branch & Share)"
+  echo "  [4] 卸载模块 4: 置顶任务状态悬浮监控 (Task Monitor)"
   echo "  [A] 卸载全部增强模块"
   echo "  [B] 返回主菜单"
   echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
 
   local sub_raw=""
-  if ! read -r -p "请输入卸载选项 [1/2/3/A/B]: " sub_raw; then
+  if ! read -r -p "请输入卸载选项 [1/2/3/4/A/B]: " sub_raw; then
     return 0
   fi
   local sub_choice="${sub_raw^^}"
@@ -251,6 +260,7 @@ uninstall_menu() {
     1) uninstall_module "1" || true ;;
     2) uninstall_module "2" || true ;;
     3) uninstall_module "3" || true ;;
+    4) uninstall_module "4" || true ;;
     A) uninstall_all || true ;;
     B|"") return 0 ;;
     *) echo -e "${C_DIM}[提示] 已取消卸载或未识别选项 '${sub_raw}'。${C_RESET}" ;;
@@ -270,8 +280,10 @@ interactive_menu() {
     echo -e "      ${C_DIM}直连已登录浏览器、极速看屏、本地 OCR 与晃动鼠标接管 (兼容 App / IDE / agy CLI)${C_RESET}"
     echo -e "  ${C_GREEN}[2] 防误关后台驻留守护 (Close Guard / agy-guard)${C_RESET}"
     echo -e "      ${C_DIM}防误关/误退隐藏后台 + agy CLI 终端会话防断连保护${C_RESET}"
-    echo -e "  ${C_GREEN}[3] 历史对话任意轮次分支工具 (Branch Conversation)${C_RESET}"
-    echo -e "      ${C_DIM}支持 App 2.0、Antigravity IDE 与 agy CLI 任意历史节点一键分叉${C_RESET}"
+    echo -e "  ${C_GREEN}[3] 历史对话分支与跨用户分享工具 (Branch & Share)${C_RESET}"
+    echo -e "      ${C_DIM}支持 App 2.0、Antigravity IDE 与 agy CLI 任意历史节点分叉与 .agyshare 分享${C_RESET}"
+    echo -e "  ${C_GREEN}[4] 置顶任务状态悬浮监控 (Always-on-Top Task HUD)${C_RESET}"
+    echo -e "      ${C_DIM}桌面置顶极简胶囊实时显示运行中/后台/刚完成任务，完成绿点高亮 + 2秒静默气泡${C_RESET}"
     echo ""
     echo -e "  ${C_CYAN}[A] 一键安装全部推荐优化${C_RESET}"
     echo -e "  ${C_YELLOW}[D] 运行环境与状态自检 (Doctor)${C_RESET}"
@@ -280,7 +292,7 @@ interactive_menu() {
     echo -e "${C_DIM}----------------------------------------------------------------${C_RESET}"
 
     local raw_choice=""
-    if ! read -r -p "请输入选项 [1/2/3/A/D/U/Q]: " raw_choice; then
+    if ! read -r -p "请输入选项 [1/2/3/4/A/D/U/Q]: " raw_choice; then
       echo ""
       break
     fi
@@ -292,6 +304,7 @@ interactive_menu() {
       1) install_module "1" || true ;;
       2) install_module "2" || true ;;
       3) install_module "3" || true ;;
+      4) install_module "4" || true ;;
       A) install_all || true ;;
       D) run_doctor || true ;;
       U) uninstall_menu || true ;;
@@ -303,7 +316,7 @@ interactive_menu() {
         continue
         ;;
       *)
-        echo -e "${C_YELLOW}[提示] 未识别的选项 '${raw_choice}'，请输入 1、2、3、A、D、U 或 Q。${C_RESET}"
+        echo -e "${C_YELLOW}[提示] 未识别的选项 '${raw_choice}'，请输入 1、2、3、4、A、D、U 或 Q。${C_RESET}"
         continue
         ;;
     esac

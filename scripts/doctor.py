@@ -968,6 +968,91 @@ def check_module_branch_conversation() -> Dict[str, Any]:
     }
 
 
+def _check_windows_task_monitor_alive() -> Tuple[bool, str]:
+    if not IS_WINDOWS:
+        return False, "非 Windows 平台"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        hdesk = u32.OpenDesktopW("Default", 0, False, 0x01FF)
+        if hdesk:
+            u32.SetThreadDesktop(hdesk)
+        hwnd = u32.FindWindowW("AntigravityTaskMonitorHiddenWnd", None)
+        if hwnd:
+            pid = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return True, f"置顶任务浮窗正在运行 (PID {pid.value})"
+        return False, "当前未运行（可运行 install_task_monitor.ps1 启动）"
+    except Exception as exc:
+        return False, f"状态检测异常 ({redact_home(str(exc))})"
+
+
+def check_module_task_monitor(is_headless: bool) -> Dict[str, Any]:
+    home = Path.home()
+    tm_dir = home / "mcp-gui-workspace" / "antigravity-task-monitor"
+    tm_script = tm_dir / "task_monitor.py"
+    script_ok = tm_script.is_file()
+    items: List[Dict[str, Any]] = [
+        {
+            "label": "置顶任务状态悬浮监控主程序 (Always-on-Top HUD)",
+            "path": display_path(tm_script),
+            "ok": script_ok,
+            "detail": "已部署" if script_ok else "脚本未安装",
+        }
+    ]
+
+    if IS_WINDOWS:
+        reg_ok, reg_detail = _check_windows_run_registry("AntigravityTaskMonitor")
+        items.append({
+            "label": "Windows 登录自动启动项",
+            "path": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AntigravityTaskMonitor",
+            "ok": reg_ok,
+            "detail": reg_detail.replace("AntigravityCloseGuard", "AntigravityTaskMonitor"),
+        })
+        alive_ok, alive_detail = _check_windows_task_monitor_alive()
+        items.append({
+            "label": "实时置顶浮窗运行状态",
+            "path": "WinSta0\\Default (AntigravityTaskMonitorHiddenWnd)",
+            "ok": alive_ok,
+            "detail": alive_detail,
+        })
+        install_cmd = r".\install.ps1 -Module 4"
+    elif IS_MACOS:
+        plist_file = home / "Library" / "LaunchAgents" / "com.antigravity.task-monitor.plist"
+        plist_ok = plist_file.is_file()
+        items.append({
+            "label": "macOS LaunchAgents 登录自启",
+            "path": display_path(plist_file),
+            "ok": plist_ok,
+            "detail": "已注册自启" if plist_ok else "尚未注册 LaunchAgent",
+        })
+        install_cmd = "bash ./install.sh --module 4"
+    else:
+        if not is_headless:
+            desktop_file = home / ".config" / "autostart" / "antigravity-task-monitor.desktop"
+            desk_ok = desktop_file.is_file()
+            items.append({
+                "label": "Linux 桌面登录自启配置",
+                "path": display_path(desktop_file),
+                "ok": desk_ok,
+                "detail": "已注册自启" if desk_ok else "尚未注册自启",
+            })
+        install_cmd = "bash ./install.sh --module 4"
+
+    passed = sum(1 for it in items if it["ok"])
+    status = "installed" if passed == len(items) else ("partial" if passed > 0 else "not_installed")
+    return {
+        "id": "task_monitor",
+        "index": 4,
+        "name": "置顶任务状态悬浮监控 (Always-on-Top Task HUD)",
+        "status": status,
+        "items": items,
+        "install_command": install_cmd,
+    }
+
+
 def collect_report() -> Dict[str, Any]:
     session_mode, is_headless = detect_session_environment()
     surfaces = detect_antigravity_surfaces()
@@ -983,6 +1068,7 @@ def collect_report() -> Dict[str, Any]:
         check_module_computer_use(surfaces=surfaces, is_headless=is_headless),
         check_module_close_guard(is_headless=is_headless),
         check_module_branch_conversation(),
+        check_module_task_monitor(is_headless=is_headless),
     ]
 
     os_label = "Windows" if IS_WINDOWS else ("macOS" if IS_MACOS else ("Linux" if IS_LINUX else platform.system()))

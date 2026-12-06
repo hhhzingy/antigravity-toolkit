@@ -192,7 +192,8 @@ NIIF_INFO = 0x00000001
 IDM_RESTORE_WINDOWS = 1001
 IDM_BRANCH_CONVERSATION = 1002
 IDM_QUIT_ANTIGRAVITY = 1003
-ACTION_ORDER = (IDM_RESTORE_WINDOWS, IDM_BRANCH_CONVERSATION, IDM_QUIT_ANTIGRAVITY)
+IDM_TASK_MONITOR = 1004
+ACTION_ORDER = (IDM_RESTORE_WINDOWS, IDM_BRANCH_CONVERSATION, IDM_TASK_MONITOR, IDM_QUIT_ANTIGRAVITY)
 
 ERROR_ALREADY_EXISTS = 183
 
@@ -202,7 +203,7 @@ CLOSE_BTN_HEIGHT_96DPI = 34
 
 # Flyout Card base geometry at 96 DPI
 FLYOUT_WIDTH_96DPI = 280
-FLYOUT_HEIGHT_96DPI = 220
+FLYOUT_HEIGHT_96DPI = 266
 
 HIDDEN_WND_CLASS = "AntigravityCloseGuardHiddenWnd"
 FLYOUT_WND_CLASS = "AntigravityTrayFlyoutWnd"
@@ -940,6 +941,25 @@ class AntigravityCloseGuard:
                 exe = pw
         subprocess.Popen([str(exe), str(branch_script), "--gui"])
 
+    def _toggle_task_monitor(self) -> None:
+        candidates = [
+            Path.home() / "mcp-gui-workspace" / "antigravity-task-monitor" / "task_monitor.py",
+            Path(__file__).resolve().parent.parent / "task_monitor" / "task_monitor.py",
+        ]
+        tm_script = next((p for p in candidates if p.exists()), None)
+        if tm_script is None:
+            self._show_balloon(
+                "未检测到任务监控浮窗",
+                "请先安装 task_monitor (模块 4) 后再使用此功能。",
+            )
+            return
+        exe = Path(sys.executable)
+        if exe.name.lower() == "python.exe":
+            pw = exe.with_name("pythonw.exe")
+            if pw.exists():
+                exe = pw
+        subprocess.Popen([str(exe), str(tm_script), "--toggle"])
+
     def _quit_antigravity_completely(self) -> None:
         if self.quitting_agy:
             return
@@ -992,6 +1012,8 @@ class AntigravityCloseGuard:
             self._restore_all_windows()
         elif cmd == IDM_BRANCH_CONVERSATION:
             self._open_branch_gui()
+        elif cmd == IDM_TASK_MONITOR:
+            self._toggle_task_monitor()
         elif cmd == IDM_QUIT_ANTIGRAVITY:
             self._quit_antigravity_completely()
 
@@ -1232,13 +1254,15 @@ class AntigravityCloseGuard:
 
         r1_y = header_h + div_px + round(6 * s)
         r2_y = r1_y + item_h + round(2 * s)
-        sep_y = r2_y + item_h + round(6 * s)
-        r3_y = sep_y + div_px + round(6 * s)
+        r3_y = r2_y + item_h + round(2 * s)
+        sep_y = r3_y + item_h + round(6 * s)
+        r4_y = sep_y + div_px + round(6 * s)
 
         return {
             IDM_RESTORE_WINDOWS: (x0, r1_y, x1, r1_y + item_h),
             IDM_BRANCH_CONVERSATION: (x0, r2_y, x1, r2_y + item_h),
-            IDM_QUIT_ANTIGRAVITY: (x0, r3_y, x1, r3_y + item_h),
+            IDM_TASK_MONITOR: (x0, r3_y, x1, r3_y + item_h),
+            IDM_QUIT_ANTIGRAVITY: (x0, r4_y, x1, r4_y + item_h),
         }
 
     def _hit_test_item(self, x: int, y: int) -> int:
@@ -1273,9 +1297,10 @@ class AntigravityCloseGuard:
             rects = self._get_item_rects(w, dpi)
             item_x0, r1_y, item_x1, _ = rects[IDM_RESTORE_WINDOWS]
             _, r2_y, _, _ = rects[IDM_BRANCH_CONVERSATION]
-            _, r3_y, _, _ = rects[IDM_QUIT_ANTIGRAVITY]
+            _, r3_y, _, _ = rects[IDM_TASK_MONITOR]
+            _, r4_y, _, _ = rects[IDM_QUIT_ANTIGRAVITY]
             item_h = round(44 * s)
-            sep_y = r2_y + item_h + round(6 * s)
+            sep_y = r3_y + item_h + round(6 * s)
 
             # 1. Crisp card surfaces & 1px dividers (#FFFFFF body, #F8F9FB header, #ECEEF2 dividers)
             _fill_gdi(0, 0, w, h, _rgb(0xFF, 0xFF, 0xFF))
@@ -1303,9 +1328,14 @@ class AntigravityCloseGuard:
                             g, float(item_x0), float(r2_y), pill_w, float(item_h),
                             pill_r, _argb(255, 0xEE, 0xF2, 0xFF),
                         )
-                    elif hover_id == IDM_QUIT_ANTIGRAVITY:
+                    elif hover_id == IDM_TASK_MONITOR:
                         _gdip_fill_round_rect(
                             g, float(item_x0), float(r3_y), pill_w, float(item_h),
+                            pill_r, _argb(255, 0xEC, 0xFD, 0xF5),
+                        )
+                    elif hover_id == IDM_QUIT_ANTIGRAVITY:
+                        _gdip_fill_round_rect(
+                            g, float(item_x0), float(r4_y), pill_w, float(item_h),
                             pill_r, _argb(255, 0xFE, 0xF2, 0xF2),
                         )
 
@@ -1381,8 +1411,29 @@ class AntigravityCloseGuard:
                     )
                     gdip.GdipDeletePen(p2)
 
-                    # Glyph 3: Power / Complete Quit
-                    ic3_cy = r3_y + item_h / 2.0
+                    # Glyph 3: Task Monitor Floating Pill / Pulse
+                    ic3_tm_cy = r3_y + item_h / 2.0
+                    col3_tm = (
+                        _argb(255, 0x05, 0x96, 0x69)
+                        if hover_id == IDM_TASK_MONITOR
+                        else _argb(255, 0x4B, 0x55, 0x63)
+                    )
+                    _gdip_stroke_round_rect(
+                        g, ic_cx - 6.8 * s, ic3_tm_cy - 4.0 * s, 13.6 * s, 8.0 * s, 4.0 * s, col3_tm, stroke_w
+                    )
+                    b_tm_dot = ctypes.c_void_p()
+                    gdip.GdipCreateSolidFill(_argb(255, 0x10, 0xB9, 0x81), ctypes.byref(b_tm_dot))
+                    tm_dr = 2.0 * s
+                    gdip.GdipFillEllipse(
+                        g, b_tm_dot, ic_cx - 3.6 * s - tm_dr, ic3_tm_cy - tm_dr, tm_dr * 2.0, tm_dr * 2.0
+                    )
+                    gdip.GdipDeleteBrush(b_tm_dot)
+                    p_tm = _gdip_make_pen(col3_tm, stroke_w)
+                    gdip.GdipDrawLine(g, p_tm, ic_cx + 0.2 * s, ic3_tm_cy, ic_cx + 4.0 * s, ic3_tm_cy)
+                    gdip.GdipDeletePen(p_tm)
+
+                    # Glyph 4: Power / Complete Quit
+                    ic3_cy = r4_y + item_h / 2.0
                     col3 = (
                         _argb(255, 0xDC, 0x26, 0x26)
                         if hover_id == IDM_QUIT_ANTIGRAVITY
@@ -1467,17 +1518,32 @@ class AntigravityCloseGuard:
                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
             )
 
-            # Item 3: Quit Antigravity
+            # Item 3: Task Monitor Floating Pill
+            _draw_text(
+                f_item_med if hover_id == IDM_TASK_MONITOR else f_item,
+                "任务监控浮窗",
+                44 * s, r3_y, w - 76 * s, r3_y + item_h,
+                _rgb(0x06, 0x5F, 0x46) if hover_id == IDM_TASK_MONITOR else _rgb(0x11, 0x18, 0x27),
+            )
+            _draw_text(
+                f_hint,
+                "显示/隐藏",
+                44 * s, r3_y, w - 18 * s, r3_y + item_h,
+                _rgb(0x10, 0xB9, 0x81) if hover_id == IDM_TASK_MONITOR else _rgb(0x9C, 0xA3, 0xAF),
+                DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
+            )
+
+            # Item 4: Quit Antigravity
             _draw_text(
                 f_item_med if hover_id == IDM_QUIT_ANTIGRAVITY else f_item,
                 "彻底退出 Antigravity",
-                44 * s, r3_y, w - 56 * s, r3_y + item_h,
+                44 * s, r4_y, w - 56 * s, r4_y + item_h,
                 _rgb(0xDC, 0x26, 0x26) if hover_id == IDM_QUIT_ANTIGRAVITY else _rgb(0x37, 0x41, 0x51),
             )
             _draw_text(
                 f_hint,
                 "Quit",
-                44 * s, r3_y, w - 18 * s, r3_y + item_h,
+                44 * s, r4_y, w - 18 * s, r4_y + item_h,
                 _rgb(0xEF, 0x44, 0x44) if hover_id == IDM_QUIT_ANTIGRAVITY else _rgb(0x9C, 0xA3, 0xAF),
                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX,
             )
@@ -1562,9 +1628,11 @@ class AntigravityCloseGuard:
         hover_map = {
             1: IDM_RESTORE_WINDOWS,
             2: IDM_BRANCH_CONVERSATION,
-            3: IDM_QUIT_ANTIGRAVITY,
+            3: IDM_TASK_MONITOR,
+            4: IDM_QUIT_ANTIGRAVITY,
             IDM_RESTORE_WINDOWS: IDM_RESTORE_WINDOWS,
             IDM_BRANCH_CONVERSATION: IDM_BRANCH_CONVERSATION,
+            IDM_TASK_MONITOR: IDM_TASK_MONITOR,
             IDM_QUIT_ANTIGRAVITY: IDM_QUIT_ANTIGRAVITY,
         }
         hover_id = hover_map.get(int(wparam_hint), 0)
