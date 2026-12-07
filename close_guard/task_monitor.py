@@ -366,24 +366,23 @@ class TaskMonitorEngine:
         return False
 
     def mark_read(self, cid: str) -> None:
-        item = self._done_items.get(cid)
-        if item is not None:
-            item.is_unread = False
+        # Completed list shows unread items only: remove immediately once read
+        self._done_items.pop(cid, None)
         self._recompute_unread_on_last()
 
     def mark_all_read(self) -> None:
-        for item in self._done_items.values():
-            item.is_unread = False
+        self._done_items.clear()
         self._recompute_unread_on_last()
 
     def _recompute_unread_on_last(self) -> None:
         done_sorted = sorted(
-            self._done_items.values(),
-            key=lambda x: (1 if x.is_unread else 0, x.completed_ts or x.last_modified_ts),
+            (x for x in self._done_items.values() if x.is_unread),
+            key=lambda x: x.completed_ts or x.last_modified_ts,
             reverse=True,
         )[:MAX_DONE_ITEMS]
+        self._done_items = {x.conversation_id: x for x in done_sorted}
         self._last_snapshot.done = done_sorted
-        self._last_snapshot.unread_done_count = sum(1 for x in done_sorted if x.is_unread)
+        self._last_snapshot.unread_done_count = len(done_sorted)
 
     def poll(self, *, force: bool = False, now: float | None = None) -> TaskSnapshot:
         cur_ts = now if now is not None else time.time()
@@ -525,7 +524,6 @@ class TaskMonitorEngine:
                 idle_top_rows.append((r, lm_ts))
 
         # 2. Side Questions (侧边聊天) real-time monitoring
-        recent_idle_sqs: list[TaskItem] = []
         sq_parent_lookup = {sq_cid: pid for sq_cid, pid in self._sq_parents_cache}
         for sq_cid, par_cid in self._sq_parents_cache:
             sq_db = self.conv_dir / f"{sq_cid}.db"
@@ -560,22 +558,6 @@ class TaskMonitorEngine:
                 current_active_map[sq_cid] = sq_item
                 self._done_items.pop(sq_cid, None)
                 self._pending_done_ticks.pop(sq_cid, None)
-            elif sq_mtime > 0 and (cur_ts - sq_mtime) <= RECENT_DONE_STARTUP_WINDOW_SEC:
-                recent_idle_sqs.append(
-                    TaskItem(
-                        conversation_id=sq_cid,
-                        title=disp_title,
-                        state="done",
-                        project_name=proj_name,
-                        step_count=sq_steps,
-                        last_modified_ts=sq_mtime,
-                        completed_ts=sq_mtime,
-                        is_unread=False,
-                        is_side_question=True,
-                        jump_title=par_title,
-                        parent_title=par_title,
-                    )
-                )
 
         running_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
         background_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
@@ -583,29 +565,7 @@ class TaskMonitorEngine:
         newly_completed: list[TaskItem] = []
 
         if not self._initialized:
-            # Startup baseline: seed up to 5 recent completions (read, NO completion toast)
-            seed_candidates: list[TaskItem] = list(recent_idle_sqs)
-            for r, lm_ts in idle_top_rows:
-                if lm_ts > 0 and (cur_ts - lm_ts) <= RECENT_DONE_STARTUP_WINDOW_SEC:
-                    cid = str(r["conversation_id"])
-                    proj_name = pmap.get(str(r.get("project_id") or "").strip(), "")
-                    title = str(r.get("title") or "").strip() or f"未命名对话 ({cid[:8]})"
-                    seed_candidates.append(
-                        TaskItem(
-                            conversation_id=cid,
-                            title=title,
-                            state="done",
-                            project_name=proj_name,
-                            step_count=int(r.get("step_count") or 0),
-                            last_modified_ts=lm_ts,
-                            completed_ts=lm_ts,
-                            is_unread=False,
-                            jump_title=title,
-                        )
-                    )
-            seed_candidates.sort(key=lambda x: x.completed_ts, reverse=True)
-            for sc in seed_candidates[:5]:
-                self._done_items[sc.conversation_id] = sc
+            # Startup baseline: completed section displays UNREAD live completions only
             self._active_meta = dict(current_active_map)
             self._initialized = True
         else:
@@ -683,13 +643,13 @@ class TaskMonitorEngine:
                 self._active_meta[cid] = item
 
         done_sorted = sorted(
-            self._done_items.values(),
-            key=lambda x: (1 if x.is_unread else 0, x.completed_ts or x.last_modified_ts),
+            (x for x in self._done_items.values() if x.is_unread),
+            key=lambda x: x.completed_ts or x.last_modified_ts,
             reverse=True,
         )[:MAX_DONE_ITEMS]
         self._done_items = {x.conversation_id: x for x in done_sorted}
 
-        unread_cnt = sum(1 for x in done_sorted if x.is_unread)
+        unread_cnt = len(done_sorted)
         self._last_snapshot = TaskSnapshot(
             running=running_items,
             background=background_items,
@@ -1691,14 +1651,14 @@ class FloatingTaskMonitorApp:
         dy = event.y_root - oy
         if abs(dx) > 4 or abs(dy) > 4:
             self._did_drag = True
-            if self.is_expanded:
-                self._close_card()
             wl, wt, wr, wb = self._get_screen_work_area()
             w = self._pill_w or self.pill_win.winfo_width()
             h = self._pill_h or self.pill_win.winfo_height()
             nx = max(wl + 4, min(wx + dx, wr - w - 4))
             ny = max(wt + 4, min(wy + dy, wb - h - 4))
             self.pill_win.geometry(f"+{nx}+{ny}")
+            if self.is_expanded and self.card_win is not None:
+                self._position_card_near_pill()
             if self.toast_win is not None:
                 self._position_toast_near_pill()
 
@@ -1783,23 +1743,12 @@ class FloatingTaskMonitorApp:
         if self.is_expanded:
             self._render_card_contents()
 
-    # ---- Expandable Task Card (Zero Flash, Click-Toggle Safe) -------------
+    # ---- Expandable Task Card (Manual Toggle Only, Pinned & Zero Focus Steal) ---
     def _toggle_card(self) -> None:
         if self.is_expanded:
             self._close_card()
         else:
             self._open_card()
-
-    def _pointer_inside_pill(self) -> bool:
-        try:
-            px, py = self.root.winfo_pointerxy()
-            rx = self.pill_win.winfo_rootx()
-            ry = self.pill_win.winfo_rooty()
-            rw = self.pill_win.winfo_width()
-            rh = self.pill_win.winfo_height()
-            return (rx <= px <= rx + rw) and (ry <= py <= ry + rh)
-        except Exception:
-            return False
 
     def _open_card(self) -> None:
         self._dismiss_toast()
@@ -1812,42 +1761,17 @@ class FloatingTaskMonitorApp:
             self.card_win = tk.Toplevel(self.root)
             self.card_win.withdraw()  # Hidden until fully built & styled (0 flash, 0 taskbar!)
             self.card_win.bind("<Escape>", lambda _e: self._close_card())
-            self.card_win.bind("<FocusOut>", self._on_card_focus_out)
 
         self._render_card_contents()
         self._position_card_near_pill()
-        _prepare_hidden_toolwindow(self.card_win, rounded=True, no_activate=False)
-        card_alpha = 0.88 if self.opacity_preset == "low" else (0.93 if self.opacity_preset == "medium" else 0.97)
+        # Keep no_activate=True & no FocusOut auto-hide so clicking outside NEVER collapses the pinned card!
+        _prepare_hidden_toolwindow(self.card_win, rounded=True, no_activate=True)
+        card_alpha = 0.86 if self.opacity_preset == "low" else (0.92 if self.opacity_preset == "medium" else 0.96)
         try:
             self.card_win.attributes("-alpha", card_alpha)
         except Exception:
             pass
-        _reveal_window_smooth(self.card_win, no_activate=False)
-        try:
-            self.card_win.focus_force()
-        except Exception:
-            pass
-
-    def _on_card_focus_out(self, _e: Any = None) -> None:
-        if self._rebuilding_card or not self.is_expanded:
-            return
-        # If user clicked the pill itself, let pill's click handler collapse deterministically!
-        if self._pointer_inside_pill():
-            return
-
-        def _check() -> None:
-            if self._rebuilding_card or not self.is_expanded or self.card_win is None:
-                return
-            if self._pointer_inside_pill():
-                return
-            try:
-                focused = self.root.focus_get()
-                if focused is None:
-                    self._close_card()
-            except Exception:
-                self._close_card()
-
-        self.root.after(140, _check)
+        _reveal_window_smooth(self.card_win, no_activate=True)
 
     def _close_card(self) -> None:
         if not self.is_expanded and (self.card_win is None or not self.card_win.winfo_viewable()):
@@ -1934,7 +1858,7 @@ class FloatingTaskMonitorApp:
                 self._build_task_row(inner, item, accent, accent_soft, now)
 
         if total_rows == 0:
-            empty_msg = "当前没有正在运行或近期完成的任务" if self.snapshot.db_available else "尚未检测到 Antigravity 本地会话数据库"
+            empty_msg = "当前没有正在运行或未读完成的任务" if self.snapshot.db_available else "尚未检测到 Antigravity 本地会话数据库"
             tk.Label(
                 inner, text=empty_msg, font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"],
                 pady=self._s(18),
@@ -2069,10 +1993,11 @@ class FloatingTaskMonitorApp:
     def _on_task_clicked(self, item: TaskItem) -> None:
         if item.state == "done":
             self.engine.mark_read(item.conversation_id)
-        self._close_card()
         self._dismiss_toast()
         self._render_pill(force=True)
         self._update_pill_alpha()
+        if self.is_expanded:
+            self._render_card_contents()
 
         target_title = item.jump_title or item.title
         threading.Thread(
