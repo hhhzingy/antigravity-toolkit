@@ -62,6 +62,7 @@ POLL_INTERVAL_SEC = 1.5
 COMPLETION_DEBOUNCE_TICKS = 1
 RECENT_DONE_STARTUP_WINDOW_SEC = 30 * 60
 SIDE_Q_ACTIVE_SCAN_WINDOW_SEC = 2 * 3600
+SIDE_Q_THINKING_TIMEOUT_SEC = 10 * 60
 BACKGROUND_STALE_WINDOW_SEC = 48 * 3600
 MAX_DONE_ITEMS = 12
 TOAST_DURATION_MS = 2000
@@ -192,6 +193,90 @@ def format_clock_time(ts: float) -> str:
         return ""
 
 
+def _iter_pb_top_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    """Minimal zero-dependency Protobuf wire-format top-level field reader."""
+    if not buf:
+        return []
+    pos, end = 0, len(buf)
+    fields: list[tuple[int, int, int | bytes]] = []
+    try:
+        while pos < end:
+            tag = 0
+            shift = 0
+            while True:
+                if pos >= end or shift > 35:
+                    return fields
+                b = buf[pos]
+                pos += 1
+                tag |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            fnum, wtype = tag >> 3, tag & 0x07
+            if fnum <= 0:
+                return fields
+            if wtype == 0:
+                val = 0
+                shift = 0
+                while True:
+                    if pos >= end or shift > 63:
+                        return fields
+                    b = buf[pos]
+                    pos += 1
+                    val |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                fields.append((fnum, 0, val))
+            elif wtype == 1:
+                if pos + 8 > end:
+                    return fields
+                fields.append((fnum, 1, buf[pos : pos + 8]))
+                pos += 8
+            elif wtype == 2:
+                ln = 0
+                shift = 0
+                while True:
+                    if pos >= end or shift > 35:
+                        return fields
+                    b = buf[pos]
+                    pos += 1
+                    ln |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                if ln < 0 or pos + ln > end:
+                    return fields
+                fields.append((fnum, 2, buf[pos : pos + ln]))
+                pos += ln
+            elif wtype == 5:
+                if pos + 4 > end:
+                    return fields
+                fields.append((fnum, 5, buf[pos : pos + 4]))
+                pos += 4
+            else:
+                return fields
+    except Exception:
+        return fields
+    return fields
+
+
+def _pb_step15_has_tool_calls(payload: bytes | None) -> bool:
+    """
+    In Antigravity `steps.step_payload` for `step_type == 15` (PLANNER_RESPONSE),
+    field 20 is the PlannerResponse message and subfield 7 holds pending `tool_calls`.
+    A `step_type == 15` with subfield 7 is a mid-turn tool invocation, NOT a final reply!
+    """
+    if not payload:
+        return False
+    for fnum, wtype, val in _iter_pb_top_fields(payload):
+        if fnum == 20 and wtype == 2 and isinstance(val, bytes):
+            for sfnum, swtype, _sval in _iter_pb_top_fields(val):
+                if sfnum == 7 and swtype == 2:
+                    return True
+    return False
+
+
 def _decode_pbtxt_str(raw: str) -> str:
     try:
         # Handle protobuf text escaped UTF-8 octal or JSON-like escapes gracefully
@@ -248,7 +333,8 @@ class TaskMonitorEngine:
         self._sq_parents_cache: list[tuple[str, str]] = []          # [(sq_cid, parent_cid), ...]
         self._sq_title_cache: dict[str, tuple[int, dict[str, str]]] = {}  # parent_cid -> (mtime_ns, {sq_cid: title})
         self._sq_db_sig_cache: dict[str, tuple[int, int, int, int]] = {}  # sq_cid -> (db_mt, db_sz, wal_mt, wal_sz)
-        self._sq_state_cache: dict[str, tuple[bool, int, float]] = {}     # sq_cid -> (is_running, step_cnt, mtime)
+        # sq_cid -> (has_active_step, is_mid_turn_thinking, step_cnt, mtime)
+        self._sq_state_cache: dict[str, tuple[bool, bool, int, float]] = {}
 
         # Active tracking for state transitions
         self._active_meta: dict[str, TaskItem] = {}
@@ -310,8 +396,17 @@ class TaskMonitorEngine:
             cached = (mt, tmap)
         return cached[1].get(sq_cid, "")
 
-    def _probe_side_question_db(self, sq_cid: str) -> tuple[bool, int, float]:
-        """Strictly read-only probe of a Side Question SQLite DB's latest step status."""
+    def _probe_side_question_db(self, sq_cid: str, cur_ts: float) -> tuple[bool, int, float]:
+        """
+        Strictly read-only probe of a Side Question SQLite DB's true turn state.
+        Prevents false "completed" alerts during LLM "Working" pauses between tool calls:
+        - Any recent step with status in (1, 2) -> active running.
+        - Latest step with status in (6, 7) (error/cancelled) -> stopped.
+        - Latest step is NOT a terminal `step_type == 15` reply (e.g. tool call `132`/`101`,
+          user prompt `14`, or a `step_type == 15` that emitted `tool_calls` in field 20.7) ->
+          still mid-turn "Working" (bounded by SIDE_Q_THINKING_TIMEOUT_SEC).
+        - Latest step IS `step_type == 15` (status 3/5) with NO tool calls -> truly done!
+        """
         sq_db = self.conv_dir / f"{sq_cid}.db"
         sig = self._file_wal_sig(sq_db)
         if sig is None:
@@ -319,22 +414,41 @@ class TaskMonitorEngine:
         mtime = max(sig[0], sig[2]) / 1e9
         prev_sig = self._sq_db_sig_cache.get(sq_cid)
         if prev_sig == sig and sq_cid in self._sq_state_cache:
-            return self._sq_state_cache[sq_cid]
+            has_active, is_mid_turn, step_cnt, cached_mt = self._sq_state_cache[sq_cid]
+            is_running = has_active or (is_mid_turn and (cur_ts - cached_mt) <= SIDE_Q_THINKING_TIMEOUT_SEC)
+            return is_running, step_cnt, cached_mt
 
-        is_running = False
+        has_active = False
+        is_mid_turn = False
         step_cnt = 0
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(f"file:{sq_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
-            rows = conn.execute("SELECT idx, status FROM steps ORDER BY idx DESC LIMIT 3").fetchall()
+            rows = conn.execute(
+                "SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT 3"
+            ).fetchall()
             if rows:
-                step_cnt = int(rows[0][0]) + 1
-                # status 1 (queued/pending) or 2 (running/generating) -> active!
-                is_running = any(int(r[1]) in (1, 2) for r in rows)
+                last_idx, last_type, last_status, last_payload = rows[0]
+                step_cnt = int(last_idx) + 1
+                has_active = any(int(r[2]) in (1, 2) for r in rows)
+                if not has_active:
+                    lst = int(last_status)
+                    ltype = int(last_type)
+                    if lst in (6, 7):
+                        # Cancelled or errored -> terminated
+                        is_mid_turn = False
+                    elif ltype != 15:
+                        # Latest finished step is a tool result (132/101/etc.) or user input (14):
+                        # model is still "Working" on the next step / final answer!
+                        is_mid_turn = True
+                    else:
+                        # step_type == 15: mid-turn only if it contains pending tool_calls (field 20 -> 7)
+                        is_mid_turn = _pb_step15_has_tool_calls(last_payload if isinstance(last_payload, bytes) else None)
         except Exception:
-            # Keep previous state on transient lock
             if sq_cid in self._sq_state_cache:
-                return self._sq_state_cache[sq_cid]
+                has_active, is_mid_turn, step_cnt, cached_mt = self._sq_state_cache[sq_cid]
+                is_running = has_active or (is_mid_turn and (cur_ts - cached_mt) <= SIDE_Q_THINKING_TIMEOUT_SEC)
+                return is_running, step_cnt, cached_mt
             return False, 0, mtime
         finally:
             if conn is not None:
@@ -343,13 +457,13 @@ class TaskMonitorEngine:
                 except Exception:
                     pass
 
-        res = (is_running, step_cnt, mtime)
         self._sq_db_sig_cache[sq_cid] = sig
-        self._sq_state_cache[sq_cid] = res
-        return res
+        self._sq_state_cache[sq_cid] = (has_active, is_mid_turn, step_cnt, mtime)
+        is_running = has_active or (is_mid_turn and (cur_ts - mtime) <= SIDE_Q_THINKING_TIMEOUT_SEC)
+        return is_running, step_cnt, mtime
 
     def _has_side_question_changes(self, cur_ts: float) -> bool:
-        """Fast stat()-only check if any recent or active Side Question DB/WAL changed."""
+        """Fast stat()-only check if any recent or active Side Question DB/WAL changed or timed out."""
         if not self._sq_parents_cache:
             return False
         for sq_cid, _parent_cid in self._sq_parents_cache:
@@ -359,6 +473,10 @@ class TaskMonitorEngine:
                 continue
             mtime = max(sig[0], sig[2]) / 1e9
             is_tracked_active = sq_cid in self._active_meta
+            if is_tracked_active:
+                cached = self._sq_state_cache.get(sq_cid)
+                if cached and (not cached[0]) and cached[1] and (cur_ts - cached[3]) > SIDE_Q_THINKING_TIMEOUT_SEC:
+                    return True
             if not is_tracked_active and sig[3] == 0 and (cur_ts - mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
                 continue
             if self._sq_db_sig_cache.get(sq_cid) != sig:
@@ -535,7 +653,7 @@ class TaskMonitorEngine:
             if not is_prev_active and sq_sig[3] == 0 and (cur_ts - sq_mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
                 continue
 
-            is_sq_running, sq_steps, sq_mtime = self._probe_side_question_db(sq_cid)
+            is_sq_running, sq_steps, sq_mtime = self._probe_side_question_db(sq_cid, cur_ts)
             par_row = by_cid.get(par_cid) or {}
             par_title = str(par_row.get("title") or "").strip() or f"主对话 ({par_cid[:6]})"
             proj_name = pmap.get(str(par_row.get("project_id") or "").strip(), "")
