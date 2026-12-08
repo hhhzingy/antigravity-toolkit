@@ -59,7 +59,7 @@ WM_TM_QUIT = WM_USER + 33
 WM_TM_HIDE = WM_USER + 34
 
 POLL_INTERVAL_SEC = 1.5
-COMPLETION_DEBOUNCE_TICKS = 1
+COMPLETION_DEBOUNCE_TICKS = 2
 RECENT_DONE_STARTUP_WINDOW_SEC = 30 * 60
 SIDE_Q_ACTIVE_SCAN_WINDOW_SEC = 2 * 3600
 SIDE_Q_THINKING_TIMEOUT_SEC = 10 * 60
@@ -67,8 +67,17 @@ BACKGROUND_STALE_WINDOW_SEC = 48 * 3600
 MAX_DONE_ITEMS = 12
 TOAST_DURATION_MS = 2000
 
+# CortexStepStatus values observed in live Antigravity SQLite DBs:
+#   1 = PENDING, 2 = RUNNING, 8 = GENERATING (Thinking/Working/streaming)
+#   3 = DONE, 4 = WAITING_FOR_USER, 5 = CLEARED (compacted), 6 = ERROR, 7 = CANCELLED
+_TERMINAL_OR_STATIC_STEP_STATUSES = frozenset({0, 3, 4, 5, 6, 7})
+
 _SQ_TITLE_RE = re.compile(
     r'side_question_titles\s*:\s*\{\s*key\s*:\s*"([0-9a-f\-]{36})"\s+value\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}',
+    re.I,
+)
+_LAST_VIEW_TIME_RE = re.compile(
+    r'last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?\s*\}',
     re.I,
 )
 
@@ -89,6 +98,7 @@ class TaskItem:
     completed_ts: float = 0.0
     is_unread: bool = False
     is_side_question: bool = False
+    parent_conversation_id: str = ""
     jump_title: str = ""
     parent_title: str = ""
     surface: str = "app"
@@ -261,20 +271,66 @@ def _iter_pb_top_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
     return fields
 
 
-def _pb_step15_has_tool_calls(payload: bytes | None) -> bool:
+def _is_active_step_status(status: int) -> bool:
     """
-    In Antigravity `steps.step_payload` for `step_type == 15` (PLANNER_RESPONSE),
-    field 20 is the PlannerResponse message and subfield 7 holds pending `tool_calls`.
-    A `step_type == 15` with subfield 7 is a mid-turn tool invocation, NOT a final reply!
+    Returns True for any in-progress step status:
+    1 (PENDING), 2 (RUNNING), 8 (GENERATING / Thinking / Working), or any future non-terminal enum.
+    """
+    return status not in _TERMINAL_OR_STATIC_STEP_STATUSES
+
+
+def _pb_step15_inspect(payload: bytes | None) -> tuple[bool, bool, bool]:
+    """
+    Inspect Antigravity `steps.step_payload` for `step_type == 15` (PLANNER_RESPONSE).
+    Returns `(has_tool_calls, has_response_text, has_final_meta)`:
+    - `field 20` is the PlannerResponse message:
+      - `subfield 7`: pending `tool_calls` (mid-turn tool invocation, NOT final reply)
+      - `subfield 1` / `8`: assistant response text (must be non-empty for a true final reply;
+        thought-only / interrupted frames only have subfield `3` and must NOT trigger completion)
+      - `subfield 14`: finalization / rendered output metadata
     """
     if not payload:
-        return False
+        return False, False, False
+    has_tool_calls = False
+    has_response_text = False
+    has_final_meta = False
     for fnum, wtype, val in _iter_pb_top_fields(payload):
         if fnum == 20 and wtype == 2 and isinstance(val, bytes):
-            for sfnum, swtype, _sval in _iter_pb_top_fields(val):
+            for sfnum, swtype, sval in _iter_pb_top_fields(val):
                 if sfnum == 7 and swtype == 2:
-                    return True
-    return False
+                    has_tool_calls = True
+                elif sfnum in (1, 8) and swtype == 2 and isinstance(sval, bytes):
+                    if sval.strip():
+                        has_response_text = True
+                elif sfnum == 14 and swtype == 2:
+                    has_final_meta = True
+    return has_tool_calls, has_response_text, has_final_meta
+
+
+def _pb_step15_has_tool_calls(payload: bytes | None) -> bool:
+    """Compatibility helper: True when `step_type == 15` carries pending tool calls (field 20.7)."""
+    has_tc, _has_resp, _has_fin = _pb_step15_inspect(payload)
+    return has_tc
+
+
+def _pb_step_created_ts(payload: bytes | None) -> float:
+    """Extract step creation epoch seconds from `step_payload` field 5 (metadata) -> 1 (created_at) -> 1 (seconds)."""
+    if not payload:
+        return 0.0
+    for fnum, wtype, val in _iter_pb_top_fields(payload):
+        if fnum == 5 and wtype == 2 and isinstance(val, bytes):
+            for mfn, mwt, mv in _iter_pb_top_fields(val):
+                if mfn == 1 and mwt == 2 and isinstance(mv, bytes):
+                    sec = 0
+                    nanos = 0
+                    for tfn, twt, tv in _iter_pb_top_fields(mv):
+                        if tfn == 1 and twt == 0 and isinstance(tv, int):
+                            sec = tv
+                        elif tfn == 2 and twt == 0 and isinstance(tv, int):
+                            nanos = tv
+                    if sec > 0:
+                        return float(sec) + (float(nanos) / 1e9)
+    return 0.0
 
 
 def _decode_pbtxt_str(raw: str) -> str:
@@ -329,17 +385,25 @@ class TaskMonitorEngine:
         self._projects_cache: dict[str, str] = {}
         self._projects_cache_ts: float = 0.0
 
-        # Side Question caches (mtime-keyed, zero wasted I/O)
-        self._sq_parents_cache: list[tuple[str, str]] = []          # [(sq_cid, parent_cid), ...]
-        self._sq_title_cache: dict[str, tuple[int, dict[str, str]]] = {}  # parent_cid -> (mtime_ns, {sq_cid: title})
-        self._sq_db_sig_cache: dict[str, tuple[int, int, int, int]] = {}  # sq_cid -> (db_mt, db_sz, wal_mt, wal_sz)
-        # sq_cid -> (has_active_step, is_mid_turn_thinking, step_cnt, mtime)
-        self._sq_state_cache: dict[str, tuple[bool, bool, int, float]] = {}
+        # Side Question, conversation step-DB, and annotation view-time caches (mtime-keyed, zero wasted I/O)
+        self._sq_parents_cache: list[tuple[str, str]] = []  # [(sq_cid, parent_cid), ...]
+        # cid -> (mtime_ns, view_ts, {sq_cid: title})
+        self._ann_cache: dict[str, tuple[int, float, dict[str, str]]] = {}
+        # cid -> (db_mt, db_sz, wal_mt, wal_sz)
+        self._conv_db_sig_cache: dict[str, tuple[int, int, int, int]] = {}
+        # cid -> (raw_state, step_cnt, terminal_idx, fresh_ts)
+        # raw_state in ("active", "mid_turn", "completed", "waiting", "aborted", "idle")
+        self._conv_state_cache: dict[str, tuple[str, int, int, float]] = {}
 
-        # Active tracking for state transitions
+        # Active tracking, duplicate-alert guard, and in-app read sync state
         self._active_meta: dict[str, TaskItem] = {}
+        self._active_start_view_ts: dict[str, float] = {}
         self._pending_done_ticks: dict[str, int] = {}
+        self._pending_done_first_ts: dict[str, float] = {}
+        self._last_notified_terminal_idx: dict[str, int] = {}
         self._done_items: dict[str, TaskItem] = {}
+        # cid -> (baseline_view_ts_at_complete, finish_ts, parent_cid)
+        self._done_view_meta: dict[str, tuple[float, float, str]] = {}
         self._last_snapshot: TaskSnapshot = TaskSnapshot(ts=time.time(), db_available=self.db_path.is_file())
 
     def _load_projects_map(self, now: float) -> dict[str, str]:
@@ -375,81 +439,169 @@ class TaskMonitorEngine:
         except OSError:
             return None
 
-    def _get_sq_title(self, parent_cid: str, sq_cid: str) -> str:
-        ann_file = self.ann_dir / f"{parent_cid}.pbtxt"
+    def _read_annotation_meta(self, cid: str) -> tuple[float, dict[str, str]]:
+        """Read & mtime-cache `last_user_view_time` and `side_question_titles` from `annotations/<cid>.pbtxt`."""
+        if not cid:
+            return 0.0, {}
+        ann_file = self.ann_dir / f"{cid}.pbtxt"
         if not ann_file.is_file():
-            return ""
+            return 0.0, {}
         try:
             mt = ann_file.stat().st_mtime_ns
         except OSError:
-            return ""
-        cached = self._sq_title_cache.get(parent_cid)
-        if cached is None or cached[0] != mt:
-            tmap: dict[str, str] = {}
-            try:
-                txt = ann_file.read_text(encoding="utf-8", errors="ignore")
-                for m in _SQ_TITLE_RE.finditer(txt):
-                    tmap[m.group(1)] = _decode_pbtxt_str(m.group(2)).strip()
-            except Exception:
-                pass
-            self._sq_title_cache[parent_cid] = (mt, tmap)
-            cached = (mt, tmap)
-        return cached[1].get(sq_cid, "")
+            return 0.0, {}
+        cached = self._ann_cache.get(cid)
+        if cached is not None and cached[0] == mt:
+            return cached[1], cached[2]
+        view_ts = 0.0
+        tmap: dict[str, str] = {}
+        try:
+            txt = ann_file.read_text(encoding="utf-8", errors="ignore")
+            vm = _LAST_VIEW_TIME_RE.search(txt)
+            if vm:
+                sec = int(vm.group(1))
+                nanos = int(vm.group(2) or 0)
+                view_ts = float(sec) + (float(nanos) / 1e9)
+            for m in _SQ_TITLE_RE.finditer(txt):
+                tmap[m.group(1)] = _decode_pbtxt_str(m.group(2)).strip()
+        except Exception:
+            pass
+        self._ann_cache[cid] = (mt, view_ts, tmap)
+        return view_ts, tmap
 
-    def _probe_side_question_db(self, sq_cid: str, cur_ts: float) -> tuple[bool, int, float]:
+    def _get_sq_title(self, parent_cid: str, sq_cid: str) -> str:
+        _vt, tmap = self._read_annotation_meta(parent_cid)
+        return tmap.get(sq_cid, "")
+
+    def _get_effective_view_time(self, cid: str, parent_cid: str = "") -> float:
         """
-        Strictly read-only probe of a Side Question SQLite DB's true turn state.
-        Prevents false "completed" alerts during LLM "Working" pauses between tool calls:
-        - Any recent step with status in (1, 2) -> active running.
-        - Latest step with status in (6, 7) (error/cancelled) -> stopped.
-        - Latest step is NOT a terminal `step_type == 15` reply (e.g. tool call `132`/`101`,
-          user prompt `14`, or a `step_type == 15` that emitted `tool_calls` in field 20.7) ->
-          still mid-turn "Working" (bounded by SIDE_Q_THINKING_TIMEOUT_SEC).
-        - Latest step IS `step_type == 15` (status 3/5) with NO tool calls -> truly done!
+        Return the latest in-app `last_user_view_time` for a conversation.
+        Side Questions do not have standalone `.pbtxt` files; viewing them updates their parent's `.pbtxt`.
         """
-        sq_db = self.conv_dir / f"{sq_cid}.db"
-        sig = self._file_wal_sig(sq_db)
+        v_self, _ = self._read_annotation_meta(cid)
+        if parent_cid:
+            v_par, _ = self._read_annotation_meta(parent_cid)
+            return max(v_self, v_par)
+        return v_self
+
+    def _sync_in_app_read_status(self) -> bool:
+        """
+        Auto-mark unread completed items as read when Antigravity updates `last_user_view_time`
+        in `annotations/<cid>.pbtxt` (or parent's `.pbtxt` for Side Questions).
+        Returns True if any unread item was cleared.
+        """
+        if not self._done_items:
+            return False
+        cleared = False
+        for cid in list(self._done_items.keys()):
+            item = self._done_items.get(cid)
+            if item is None:
+                continue
+            baseline_vt, finish_ts, par_cid = self._done_view_meta.get(
+                cid, (0.0, item.completed_ts or item.last_modified_ts, item.parent_conversation_id)
+            )
+            cur_vt = self._get_effective_view_time(cid, par_cid)
+            if cur_vt <= 0.0:
+                continue
+            # Clear when Antigravity recorded a fresh view timestamp after completion
+            if (cur_vt > baseline_vt + 0.05) and (cur_vt >= finish_ts - 2.0):
+                self._done_items.pop(cid, None)
+                self._done_view_meta.pop(cid, None)
+                cleared = True
+        if cleared:
+            self._recompute_unread_on_last()
+        return cleared
+
+    def _probe_conv_db(self, cid: str, cur_ts: float) -> tuple[str, int, int, float]:
+        """
+        Strictly read-only probe of `conversations/<cid>.db` to classify true turn state.
+        Returns `(turn_state, step_count, terminal_step_idx, effective_ts)` where `turn_state` is:
+        - `"missing"`: DB file not present on disk
+        - `"running"`: step status in (1=PENDING, 2=RUNNING, 8=GENERATING/Thinking/Working, ...)
+                       OR fresh mid-turn step (tool call / user prompt / thought-only / tool_calls in 20.7)
+        - `"completed"`: latest step is terminal `step_type == 15, status == 3` with real response text
+                         and NO pending `tool_calls` (field 20.7); `terminal_step_idx` is its `idx`
+        - `"waiting"`: latest step has `status == 4` (waiting for user tool approval)
+        - `"aborted"`: latest step has `status in (6, 7)` (error or cancelled)
+        - `"idle"`: empty, cleared (`status == 5`), or stale unfinished historical step
+        """
+        conv_db = self.conv_dir / f"{cid}.db"
+        sig = self._file_wal_sig(conv_db)
         if sig is None:
-            return False, 0, 0.0
-        mtime = max(sig[0], sig[2]) / 1e9
-        prev_sig = self._sq_db_sig_cache.get(sq_cid)
-        if prev_sig == sig and sq_cid in self._sq_state_cache:
-            has_active, is_mid_turn, step_cnt, cached_mt = self._sq_state_cache[sq_cid]
-            is_running = has_active or (is_mid_turn and (cur_ts - cached_mt) <= SIDE_Q_THINKING_TIMEOUT_SEC)
-            return is_running, step_cnt, cached_mt
+            return "missing", 0, -1, 0.0
+        file_mtime = max(sig[0], sig[2]) / 1e9
+        prev_sig = self._conv_db_sig_cache.get(cid)
+        if prev_sig == sig and cid in self._conv_state_cache:
+            raw_state, step_cnt, term_idx, fresh_ts = self._conv_state_cache[cid]
+            if raw_state == "active":
+                return "running", step_cnt, term_idx, fresh_ts
+            if raw_state == "mid_turn":
+                st = "running" if (cur_ts - fresh_ts) <= SIDE_Q_THINKING_TIMEOUT_SEC else "idle"
+                return st, step_cnt, term_idx, fresh_ts
+            return raw_state, step_cnt, term_idx, fresh_ts
 
-        has_active = False
-        is_mid_turn = False
+        raw_state = "idle"
         step_cnt = 0
+        term_idx = -1
+        fresh_ts = file_mtime
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(f"file:{sq_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+            conn = sqlite3.connect(f"file:{conv_db.as_posix()}?mode=ro", uri=True, timeout=1.0)
             rows = conn.execute(
-                "SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT 3"
+                "SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT 5"
             ).fetchall()
             if rows:
                 last_idx, last_type, last_status, last_payload = rows[0]
-                step_cnt = int(last_idx) + 1
-                has_active = any(int(r[2]) in (1, 2) for r in rows)
-                if not has_active:
-                    lst = int(last_status)
-                    ltype = int(last_type)
-                    if lst in (6, 7):
-                        # Cancelled or errored -> terminated
-                        is_mid_turn = False
-                    elif ltype != 15:
-                        # Latest finished step is a tool result (132/101/etc.) or user input (14):
-                        # model is still "Working" on the next step / final answer!
-                        is_mid_turn = True
+                lidx = int(last_idx)
+                ltype = int(last_type)
+                lst = int(last_status)
+                payload_bytes = last_payload if isinstance(last_payload, bytes) else None
+                step_cnt = lidx + 1
+
+                # Use real step creation timestamp when WAL is empty (prevents WAL-checkpoint false freshness!)
+                step_ts = _pb_step_created_ts(payload_bytes)
+                if sig[3] > 0:
+                    fresh_ts = max(step_ts, file_mtime)
+                elif step_ts > 0.0:
+                    fresh_ts = step_ts
+                else:
+                    fresh_ts = file_mtime
+
+                if _is_active_step_status(lst):
+                    # Covers status=1 (PENDING), status=2 (RUNNING), status=8 (GENERATING / Thinking / Working)
+                    raw_state = "active"
+                elif lst in (6, 7):
+                    raw_state = "aborted"
+                elif lst == 4:
+                    raw_state = "waiting"
+                elif lst == 5:
+                    raw_state = "idle"
+                elif lst == 3:
+                    if ltype == 15:
+                        has_tc, has_resp, _has_fin = _pb_step15_inspect(payload_bytes)
+                        if (not has_tc) and has_resp:
+                            raw_state = "completed"
+                            term_idx = lidx
+                        else:
+                            # step_type=15 with pending tool_calls (20.7) OR thought-only/interrupted frame
+                            raw_state = "mid_turn"
                     else:
-                        # step_type == 15: mid-turn only if it contains pending tool_calls (field 20 -> 7)
-                        is_mid_turn = _pb_step15_has_tool_calls(last_payload if isinstance(last_payload, bytes) else None)
+                        # Latest finished step is tool result (132), user input (14), continuation (17),
+                        # compaction (23), or system message (101)
+                        if any(_is_active_step_status(int(r[2])) for r in rows[1:]):
+                            raw_state = "active"
+                        else:
+                            raw_state = "mid_turn"
         except Exception:
-            if sq_cid in self._sq_state_cache:
-                has_active, is_mid_turn, step_cnt, cached_mt = self._sq_state_cache[sq_cid]
-                is_running = has_active or (is_mid_turn and (cur_ts - cached_mt) <= SIDE_Q_THINKING_TIMEOUT_SEC)
-                return is_running, step_cnt, cached_mt
-            return False, 0, mtime
+            if cid in self._conv_state_cache:
+                raw_state, step_cnt, term_idx, fresh_ts = self._conv_state_cache[cid]
+                if raw_state == "active":
+                    return "running", step_cnt, term_idx, fresh_ts
+                if raw_state == "mid_turn":
+                    st = "running" if (cur_ts - fresh_ts) <= SIDE_Q_THINKING_TIMEOUT_SEC else "idle"
+                    return st, step_cnt, term_idx, fresh_ts
+                return raw_state, step_cnt, term_idx, fresh_ts
+            return "idle", 0, -1, file_mtime
         finally:
             if conn is not None:
                 try:
@@ -457,39 +609,63 @@ class TaskMonitorEngine:
                 except Exception:
                     pass
 
-        self._sq_db_sig_cache[sq_cid] = sig
-        self._sq_state_cache[sq_cid] = (has_active, is_mid_turn, step_cnt, mtime)
-        is_running = has_active or (is_mid_turn and (cur_ts - mtime) <= SIDE_Q_THINKING_TIMEOUT_SEC)
-        return is_running, step_cnt, mtime
+        self._conv_db_sig_cache[cid] = sig
+        self._conv_state_cache[cid] = (raw_state, step_cnt, term_idx, fresh_ts)
+        if raw_state == "active":
+            return "running", step_cnt, term_idx, fresh_ts
+        if raw_state == "mid_turn":
+            st = "running" if (cur_ts - fresh_ts) <= SIDE_Q_THINKING_TIMEOUT_SEC else "idle"
+            return st, step_cnt, term_idx, fresh_ts
+        return raw_state, step_cnt, term_idx, fresh_ts
+
+    def _probe_side_question_db(self, sq_cid: str, cur_ts: float) -> tuple[bool, int, float]:
+        """Compatibility wrapper around `_probe_conv_db` returning `(is_running, step_count, fresh_ts)`."""
+        tstate, step_cnt, _term_idx, fresh_ts = self._probe_conv_db(sq_cid, cur_ts)
+        return (tstate == "running"), step_cnt, fresh_ts
 
     def _has_side_question_changes(self, cur_ts: float) -> bool:
-        """Fast stat()-only check if any recent or active Side Question DB/WAL changed or timed out."""
-        if not self._sq_parents_cache:
-            return False
+        """
+        Fast stat()-only check if any recent/active Side Question DB/WAL or tracked active
+        conversation DB/WAL changed or hit mid-turn timeout.
+        """
+        checked: set[str] = set()
+        # 1. Always check all currently tracked active conversations (including main convs held running by step DB)
+        for cid in self._active_meta:
+            checked.add(cid)
+            conv_db = self.conv_dir / f"{cid}.db"
+            sig = self._file_wal_sig(conv_db)
+            if sig is None:
+                continue
+            cached = self._conv_state_cache.get(cid)
+            if cached and cached[0] == "mid_turn" and (cur_ts - cached[3]) > SIDE_Q_THINKING_TIMEOUT_SEC:
+                return True
+            if self._conv_db_sig_cache.get(cid) != sig:
+                return True
+
+        # 2. Check recent Side Question DBs
         for sq_cid, _parent_cid in self._sq_parents_cache:
+            if sq_cid in checked:
+                continue
             sq_db = self.conv_dir / f"{sq_cid}.db"
             sig = self._file_wal_sig(sq_db)
             if sig is None:
                 continue
             mtime = max(sig[0], sig[2]) / 1e9
-            is_tracked_active = sq_cid in self._active_meta
-            if is_tracked_active:
-                cached = self._sq_state_cache.get(sq_cid)
-                if cached and (not cached[0]) and cached[1] and (cur_ts - cached[3]) > SIDE_Q_THINKING_TIMEOUT_SEC:
-                    return True
-            if not is_tracked_active and sig[3] == 0 and (cur_ts - mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
+            if sig[3] == 0 and (cur_ts - mtime) > SIDE_Q_ACTIVE_SCAN_WINDOW_SEC:
                 continue
-            if self._sq_db_sig_cache.get(sq_cid) != sig:
+            if self._conv_db_sig_cache.get(sq_cid) != sig:
                 return True
         return False
 
     def mark_read(self, cid: str) -> None:
         # Completed list shows unread items only: remove immediately once read
         self._done_items.pop(cid, None)
+        self._done_view_meta.pop(cid, None)
         self._recompute_unread_on_last()
 
     def mark_all_read(self) -> None:
         self._done_items.clear()
+        self._done_view_meta.clear()
         self._recompute_unread_on_last()
 
     def _recompute_unread_on_last(self) -> None:
@@ -520,6 +696,8 @@ class TaskMonitorEngine:
             and not sq_changed
             and not self._pending_done_ticks
         ):
+            # Still perform O(unread) stat-only in-app read sync so reading in Antigravity clears HUD within 1.5s
+            self._sync_in_app_read_status()
             self._last_snapshot.ts = cur_ts
             self._last_snapshot.newly_completed = []
             return self._last_snapshot
@@ -621,7 +799,9 @@ class TaskMonitorEngine:
                 running_items.append(item)
                 current_active_map[cid] = item
                 self._done_items.pop(cid, None)
+                self._done_view_meta.pop(cid, None)
                 self._pending_done_ticks.pop(cid, None)
+                self._pending_done_first_ts.pop(cid, None)
             elif is_bg_active:
                 item = TaskItem(
                     conversation_id=cid,
@@ -637,7 +817,9 @@ class TaskMonitorEngine:
                 background_items.append(item)
                 current_active_map[cid] = item
                 self._done_items.pop(cid, None)
+                self._done_view_meta.pop(cid, None)
                 self._pending_done_ticks.pop(cid, None)
+                self._pending_done_first_ts.pop(cid, None)
             else:
                 idle_top_rows.append((r, lm_ts))
 
@@ -669,13 +851,16 @@ class TaskMonitorEngine:
                     step_count=sq_steps,
                     last_modified_ts=sq_mtime,
                     is_side_question=True,
+                    parent_conversation_id=par_cid,
                     jump_title=par_title,
                     parent_title=par_title,
                 )
                 running_items.append(sq_item)
                 current_active_map[sq_cid] = sq_item
                 self._done_items.pop(sq_cid, None)
+                self._done_view_meta.pop(sq_cid, None)
                 self._pending_done_ticks.pop(sq_cid, None)
+                self._pending_done_first_ts.pop(sq_cid, None)
 
         running_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
         background_items.sort(key=lambda x: x.last_modified_ts, reverse=True)
@@ -685,18 +870,24 @@ class TaskMonitorEngine:
         if not self._initialized:
             # Startup baseline: completed section displays UNREAD live completions only
             self._active_meta = dict(current_active_map)
+            for cid, item in current_active_map.items():
+                par_cid = item.parent_conversation_id if item.is_side_question else ""
+                self._active_start_view_ts[cid] = self._get_effective_view_time(cid, par_cid)
             self._initialized = True
         else:
             for prev_cid, prev_item in list(self._active_meta.items()):
                 if prev_cid in current_active_map:
                     self._pending_done_ticks.pop(prev_cid, None)
+                    self._pending_done_first_ts.pop(prev_cid, None)
                     continue
 
                 # Validate existence before confirming completion
                 if prev_item.is_side_question:
                     if not (self.conv_dir / f"{prev_cid}.db").is_file():
                         self._active_meta.pop(prev_cid, None)
+                        self._active_start_view_ts.pop(prev_cid, None)
                         self._pending_done_ticks.pop(prev_cid, None)
+                        self._pending_done_first_ts.pop(prev_cid, None)
                         continue
                     cur_row = None
                 else:
@@ -706,10 +897,43 @@ class TaskMonitorEngine:
                         cur_row = extra[0] if extra else None
                     if cur_row is None or int(cur_row.get("killed") or 0) != 0:
                         self._active_meta.pop(prev_cid, None)
+                        self._active_start_view_ts.pop(prev_cid, None)
                         self._pending_done_ticks.pop(prev_cid, None)
+                        self._pending_done_first_ts.pop(prev_cid, None)
                         continue
 
+                # Cross-verify true turn completion in conversations/<cid>.db (blocks Thinking/Working/tool false alarms!)
+                turn_state, db_steps, term_idx, db_ts = self._probe_conv_db(prev_cid, cur_ts)
+                if turn_state == "running":
+                    # Still actively generating (status=8) or mid-turn between tools/thinking -> keep running!
+                    self._pending_done_ticks.pop(prev_cid, None)
+                    self._pending_done_first_ts.pop(prev_cid, None)
+                    prev_item.step_count = max(prev_item.step_count, db_steps)
+                    if prev_item.state == "running":
+                        running_items.append(prev_item)
+                    else:
+                        background_items.append(prev_item)
+                    continue
+
+                if turn_state in ("aborted", "waiting", "idle"):
+                    # Cancelled, errored, waiting for permission, or timed out mid-turn -> never fire fake completion!
+                    self._pending_done_ticks.pop(prev_cid, None)
+                    self._pending_done_first_ts.pop(prev_cid, None)
+                    self._active_meta.pop(prev_cid, None)
+                    self._active_start_view_ts.pop(prev_cid, None)
+                    continue
+
+                # Duplicate-alert guard: the exact same terminal step index can NEVER notify twice
+                if turn_state == "completed" and term_idx >= 0 and term_idx <= self._last_notified_terminal_idx.get(prev_cid, -1):
+                    self._pending_done_ticks.pop(prev_cid, None)
+                    self._pending_done_first_ts.pop(prev_cid, None)
+                    self._active_meta.pop(prev_cid, None)
+                    self._active_start_view_ts.pop(prev_cid, None)
+                    continue
+
                 ticks = self._pending_done_ticks.get(prev_cid, 0) + 1
+                if prev_cid not in self._pending_done_first_ts:
+                    self._pending_done_first_ts[prev_cid] = cur_ts
                 if ticks <= self.debounce_ticks:
                     self._pending_done_ticks[prev_cid] = ticks
                     if prev_item.state == "running":
@@ -719,28 +943,45 @@ class TaskMonitorEngine:
                     continue
 
                 self._pending_done_ticks.pop(prev_cid, None)
+                first_done_ts = self._pending_done_first_ts.pop(prev_cid, cur_ts)
                 self._active_meta.pop(prev_cid, None)
+                start_view_ts = self._active_start_view_ts.pop(prev_cid, 0.0)
+                if turn_state == "completed" and term_idx >= 0:
+                    self._last_notified_terminal_idx[prev_cid] = term_idx
 
                 if prev_item.is_side_question:
-                    par_cid = sq_parent_lookup.get(prev_cid, "")
+                    par_cid = prev_item.parent_conversation_id or sq_parent_lookup.get(prev_cid, "")
                     sq_raw = self._get_sq_title(par_cid, prev_cid) if par_cid else ""
                     fin_title = f"侧边 · {sq_raw}" if sq_raw else prev_item.title
+                    # Use first_done_ts (actual completion observation time, NOT step creation time before Thinking!)
+                    finish_ts = max(first_done_ts, db_ts) if db_ts <= cur_ts + 5.0 else first_done_ts
+                    cur_view_ts = self._get_effective_view_time(prev_cid, par_cid)
+                    if cur_view_ts > start_view_ts + 0.05 and cur_view_ts >= finish_ts - 0.5:
+                        # Already viewed in Antigravity after completion -> skip unread badge & toast
+                        continue
                     done_item = TaskItem(
                         conversation_id=prev_cid,
                         title=fin_title,
                         state="done",
                         project_name=prev_item.project_name,
-                        step_count=prev_item.step_count,
-                        last_modified_ts=cur_ts,
+                        step_count=max(prev_item.step_count, db_steps),
+                        last_modified_ts=finish_ts,
                         completed_ts=cur_ts,
                         is_unread=True,
                         is_side_question=True,
+                        parent_conversation_id=par_cid,
                         jump_title=prev_item.jump_title,
                         parent_title=prev_item.parent_title,
                     )
+                    self._done_view_meta[prev_cid] = (cur_view_ts, finish_ts, par_cid)
                 else:
                     assert cur_row is not None
                     lm_ts = _parse_iso_timestamp(cur_row.get("last_modified_time")) or cur_ts
+                    finish_ts = max(first_done_ts, lm_ts)
+                    cur_view_ts = self._get_effective_view_time(prev_cid, "")
+                    if cur_view_ts > start_view_ts + 0.05 and cur_view_ts >= finish_ts - 0.5:
+                        # Already viewed in Antigravity after completion -> skip unread badge & toast
+                        continue
                     title = str(cur_row.get("title") or "").strip() or prev_item.title
                     proj_name = pmap.get(str(cur_row.get("project_id") or "").strip(), prev_item.project_name)
                     done_item = TaskItem(
@@ -748,17 +989,24 @@ class TaskMonitorEngine:
                         title=title,
                         state="done",
                         project_name=proj_name,
-                        step_count=int(cur_row.get("step_count") or prev_item.step_count),
-                        last_modified_ts=lm_ts,
+                        step_count=max(int(cur_row.get("step_count") or prev_item.step_count), db_steps),
+                        last_modified_ts=finish_ts,
                         completed_ts=cur_ts,
                         is_unread=True,
                         jump_title=title,
                     )
+                    self._done_view_meta[prev_cid] = (cur_view_ts, finish_ts, "")
                 self._done_items[prev_cid] = done_item
                 newly_completed.append(done_item)
 
             for cid, item in current_active_map.items():
+                if cid not in self._active_meta:
+                    par_cid = item.parent_conversation_id if item.is_side_question else ""
+                    self._active_start_view_ts[cid] = self._get_effective_view_time(cid, par_cid)
                 self._active_meta[cid] = item
+
+            # Auto-sync read status for all existing unread completed items against annotations/*.pbtxt
+            self._sync_in_app_read_status()
 
         done_sorted = sorted(
             (x for x in self._done_items.values() if x.is_unread),
@@ -766,6 +1014,9 @@ class TaskMonitorEngine:
             reverse=True,
         )[:MAX_DONE_ITEMS]
         self._done_items = {x.conversation_id: x for x in done_sorted}
+        for stale_cid in list(self._done_view_meta.keys()):
+            if stale_cid not in self._done_items:
+                self._done_view_meta.pop(stale_cid, None)
 
         unread_cnt = len(done_sorted)
         self._last_snapshot = TaskSnapshot(
@@ -1499,6 +1750,7 @@ class FloatingTaskMonitorApp:
         self._toast_after_id: str | None = None
         self._toast_hovering = False
         self._toast_queue: list[TaskItem] = []
+        self._current_toast_cid: str = ""
 
         self._build_pill()
         self._position_pill_initial()
@@ -2136,6 +2388,7 @@ class FloatingTaskMonitorApp:
         if not self._toast_queue or self.is_hidden:
             return
         item = self._toast_queue.pop(0)
+        self._current_toast_cid = item.conversation_id
         self._toast_hovering = False
         tk = self.tk
         c = self.c
@@ -2249,6 +2502,7 @@ class FloatingTaskMonitorApp:
             except Exception:
                 pass
             self.toast_win = None
+        self._current_toast_cid = ""
 
     # ---- Calm Change-Only Poll Loop (Zero Flicker) ------------------------
     def _snapshot_card_sig(self, snap: TaskSnapshot) -> Any:
@@ -2268,6 +2522,11 @@ class FloatingTaskMonitorApp:
             changed = csig != self._last_card_sig
             self._last_card_sig = csig
             if not self.is_hidden:
+                unread_cids = {x.conversation_id for x in snap.done}
+                if self._toast_queue:
+                    self._toast_queue = [x for x in self._toast_queue if x.conversation_id in unread_cids]
+                if self._current_toast_cid and self._current_toast_cid not in unread_cids:
+                    self._dismiss_toast()
                 if changed:
                     self._render_pill()
                     self._update_pill_alpha()
