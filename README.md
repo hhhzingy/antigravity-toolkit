@@ -36,8 +36,9 @@
 | 模块 | 解决痛点 | 核心体验 | 详细说明 |
 | :--- | :--- | :--- | :--- |
 | **⚡ 桌面与浏览器极速控制**<br>`computer_use` | 新开空白浏览器丢登录、看屏慢、特殊窗口点不准、抢鼠标控制权 | 直连日常已登录 Chrome/Edge；`~0.1s` 极速看屏 + 微信/游戏本地 OCR；**晃动鼠标瞬间接管**（停手 2 秒自动恢复） | [查看详情](./computer_use/README.md) |
-| **🛡️ 防误关托盘守护 + 置顶任务监控**<br>`close_guard` | 误点 `✕`/`Alt+F4` 杀掉后台任务，或切去干别的活时看不清哪些会话还在跑/刚跑完 | 点关闭自动收进托盘，后台任务 **100% 不断连**；内置**无任务栏、零闪烁置顶轻透明小胶囊**，实时监测**运行中 / 后台 Swarm / 侧边聊天 / 刚完成**（完成绿点高亮 + 2 秒无声轻气泡，单击展开/再点折叠，托盘右键一键显隐） | [查看详情](./close_guard/README.md) |
+| **🛡️ 防误关托盘守护 + 置顶任务监控**<br>`close_guard` | 误点 `✕`/`Alt+F4` 杀掉后台任务，或切去干别的活时看不清哪些会话还在跑/刚跑完 | 点关闭自动收进托盘，后台任务 **100% 不断连**；内置**无任务栏、零闪烁置顶轻透明小胶囊**，实时监测**运行中 / 后台 Swarm / 侧边聊天 / 未读完成**（基于生成态 `status=8` 与终态回复步复核零误报；完成绿点高亮 + 2 秒无声轻气泡；**在应用内阅读后约 1.5 秒自动消红**；单击展开/再点折叠，托盘右键一键显隐） | [查看详情](./close_guard/README.md) |
 | **🌿 对话分支与跨用户分享**<br>`branch_conversation` | 长对话想从中间某轮分叉探索，或想把对话连同 Swarm 团队发给其他用户无缝续聊 | 现代 Studio 风格可视化工具（搜索、按项目分组、轮次预览、`~0.5s` 免重启开分支）；支持跨系统导出/导入 **`.agyshare`** 分享包（完整迁移 Swarm 成员、子代理与讨论板，自动脱敏本机路径与 API Key）及 Markdown 交接文档 | [查看详情](./branch_conversation/README.md) |
+| **💬 精简阶段播报规则（Codex 风格）**<br>`rules` | 复杂任务全程“黑盒沉默”不知道卡在哪，或动辄输出长篇流水账太啰嗦 | 全局写入 `~/.gemini/config/GEMINI.md`（不覆盖已有规则）：**简单任务静音**，复杂任务仅在阶段切换时同轮附带 **1 句 ≤35 字中文进度**（已确认/完成什么 + 下一步做什么），不占额外回合、不刷流水账 | [查看规则](./rules/concise-progress.md) |
 
 > 💬 **想了解底层原理或进阶配置？** 直接问你的 Agent，或点进表格右侧的模块目录查看详情。
 
@@ -91,7 +92,7 @@ python scripts/doctor.py   # Ubuntu/Linux 若无 python 别名请运行 python3 
 
 ### 🛡️ 防误关托盘守护与置顶任务监控（`close_guard` · [模块文档](./close_guard/README.md)）
 - **无感守护**：安装后自动后台运行并设为登录自启；点 `✕` 或按 `Alt+F4`（Linux 含 `Ctrl+Q`）自动隐藏到托盘，后台任务照常运行。
-- **内置置顶任务小胶囊**：随守护自动启停、绝不占任务栏、零 Token 消耗；实时监测主会话、Swarm/子代理与**侧边聊天（Side Questions）**状态，单击展开/再点折叠，点击任务直达对话，完成后绿点高亮 + 弹 2 秒无声轻气泡；右键托盘图标点击 **`任务监控浮窗`** 即可随时开关，右键胶囊可调低/中/高透明度与深浅主题。
+- **内置置顶任务小胶囊**：随守护自动启停、绝不占任务栏、零 Token 消耗；实时监测主会话、Swarm/子代理与**侧边聊天（Side Questions）**状态，内置 `status=8` 生成态与 `step_type=15` 终态回复校验防误报；单击展开/再点折叠（点外部空白不收起），完成后绿点高亮 + 弹 2 秒无声轻气泡，**在 Antigravity 内查看该对话后自动同步已读消红**；右键托盘图标点击 **`任务监控浮窗`** 即可随时开关，右键胶囊可调低/中/高透明度与深浅主题。
 - **唤回与退出**：Windows 左键单击托盘图标唤回窗口；右键托盘点 **`彻底退出 Antigravity (Quit)`** 才真正关闭。
 - **一键卸载**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\close_guard\uninstall_close_guard.ps1`；macOS / Linux 运行 `bash ./close_guard/uninstall_close_guard.sh`。
 
@@ -99,6 +100,10 @@ python scripts/doctor.py   # Ubuntu/Linux 若无 python 别名请运行 python3 
 - **随手分叉**：右键系统托盘图标点 **`对话分支克隆...`** 打开现代 Studio 可视化窗口（支持搜索对话、查看完整轮次内容并一键跳进新对话）；或直接在聊天框对 Agent 说 *“把当前对话克隆到第 5 轮”*；也可运行 `~/mcp-gui-workspace/antigravity-branch/branch_conversation.py --gui`。
 - **跨用户分享与 Swarm 迁移**：在 Studio 窗口右上角点击 **`↗ 导出分享`** / **`↙ 导入分享`**（或直接对 AI 说 *“把当前对话导出为 .agyshare 发给同事”*），一键把主对话及关联的 `/swarm` 团队、子代理和讨论板脱敏打包，发给 Windows / macOS / Linux 上的其他 Antigravity 用户导入续聊。
 - **一键卸载**：Windows 运行 `powershell -ExecutionPolicy Bypass -File .\branch_conversation\uninstall_branch_tool.ps1`；macOS / Linux 运行 `bash ./branch_conversation/uninstall_branch_tool.sh`。
+
+### 💬 精简阶段播报全局规则（`rules` · [规则文件](./rules/concise-progress.md)）
+- **Codex 风格轻量进度**：简单任务直接给结果不播报；复杂多步骤任务（≥3 步）仅在阶段切换（开始排查 / 定位根因 / 开始修改 / 验证结果 / 遇阻转向）时，与工具调用同一轮附带 1 句 ≤35 字中文进度，杜绝流水账且不增加额外调用轮次。
+- **无损一键装卸**：安装运行 `python rules/install_rules.py`（或通过向导选择模块 `4`），幂等追加到 `~/.gemini/config/GEMINI.md`（与 `agy` CLI 配置）且绝不覆盖已有规则；卸载运行 `python rules/install_rules.py --uninstall` 仅精确移除本段落。
 
 ---
 

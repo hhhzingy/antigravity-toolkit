@@ -10,10 +10,10 @@
 .EXAMPLE
     .\install.ps1                       # 启动交互式菜单（推荐新手使用）
     .\install.ps1 -All                  # 一键安装全部推荐增强模块
-    .\install.ps1 -Module 1             # 按编号安装指定模块（如 1, 2, 3）
+    .\install.ps1 -Module 1             # 按编号安装指定模块（如 1, 2, 3, 4）
     .\install.ps1 -Doctor               # 运行环境与安装状态健康自检
     .\install.ps1 -Uninstall            # 卸载全部增强模块
-    .\install.ps1 -Uninstall -Module 2  # 按编号单独卸载指定模块（如 1, 2, 3）
+    .\install.ps1 -Uninstall -Module 2  # 按编号单独卸载指定模块（如 1, 2, 3, 4）
 #>
 
 [CmdletBinding()]
@@ -57,11 +57,11 @@ function Show-Usage {
     Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "  .\install.ps1                       启动可视化数字菜单（默认推荐）"
     Write-Host "  .\install.ps1 -All                  一键安装全部推荐增强模块"
-    Write-Host "  .\install.ps1 -Module 1             按编号安装指定模块 (如 1, 2, 3)"
-    Write-Host "  .\install.ps1 -Module 2,3           同时安装多个指定模块"
+    Write-Host "  .\install.ps1 -Module 1             按编号安装指定模块 (如 1, 2, 3, 4)"
+    Write-Host "  .\install.ps1 -Module 2,4           同时安装多个指定模块"
     Write-Host "  .\install.ps1 -Doctor               运行环境与安装状态自检 (Doctor)"
     Write-Host "  .\install.ps1 -Uninstall            卸载全部已安装增强模块"
-    Write-Host "  .\install.ps1 -Uninstall -Module 2  单独卸载指定模块 (如 1, 2, 3)"
+    Write-Host "  .\install.ps1 -Uninstall -Module 2  单独卸载指定模块 (如 1, 2, 3, 4)"
     Write-Host "  .\install.ps1 -Help                 显示本帮助说明"
     Write-Host ""
 }
@@ -176,6 +176,40 @@ function Invoke-PowerShellScript {
     return $true
 }
 
+function Invoke-RuleInstaller {
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$UninstallMode
+    )
+
+    $ruleScript = Join-Path $RepoRoot "rules\install_rules.py"
+    if (-not (Test-Path $ruleScript)) {
+        Write-Host "[错误] 未找到规则安装脚本: $ruleScript" -ForegroundColor Red
+        return $false
+    }
+    $pyExe = Get-RealPythonExe
+    if (-not $pyExe) {
+        Write-Host "[提示] 未检测到 Python 3，跳过精简阶段播报规则写入。" -ForegroundColor Yellow
+        return $false
+    }
+    $title = if ($UninstallMode) { "卸载 [模块 4] 精简阶段播报全局规则 (Codex 风格)" } else { "[模块 4] 精简阶段播报全局规则 (Codex 风格)" }
+    Write-Host ""
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host ">>> 正在执行: $title" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    $env:PYTHONDONTWRITEBYTECODE = "1"
+    if ($UninstallMode) {
+        & $pyExe -B $ruleScript --uninstall | Out-Host
+    } else {
+        & $pyExe -B $ruleScript | Out-Host
+    }
+    if ($LASTEXITCODE -ne 0) {
+        return $false
+    }
+    Write-Host "[完成] $title 已执行完毕！" -ForegroundColor Green
+    return $true
+}
+
 function Invoke-ModuleInstall {
     param(
         [Parameter(Mandatory = $true)]
@@ -198,8 +232,11 @@ function Invoke-ModuleInstall {
                 -RelativePath "branch_conversation\install_branch_tool.ps1" `
                 -Title "[模块 3] 历史对话分支与跨用户分享工具 (Branch & Share)"
         }
+        { $_ -in @("4", "rules", "progress", "concise-progress", "concise_progress") } {
+            return Invoke-RuleInstaller
+        }
         default {
-            Write-Host "[错误] 未知的模块标识: '$Id'。可选值为 1、2、3。" -ForegroundColor Red
+            Write-Host "[错误] 未知的模块标识: '$Id'。可选值为 1、2、3、4。" -ForegroundColor Red
             return $false
         }
     }
@@ -227,11 +264,14 @@ function Invoke-ModuleUninstall {
                 -RelativePath "branch_conversation\uninstall_branch_tool.ps1" `
                 -Title "卸载 [模块 3] 历史对话分支与跨用户分享工具 (Branch & Share)"
         }
+        { $_ -in @("4", "rules", "progress", "concise-progress", "concise_progress") } {
+            return Invoke-RuleInstaller -UninstallMode
+        }
         { $_ -in @("all", "a") } {
             return Invoke-UninstallAll
         }
         default {
-            Write-Host "[错误] 未知的卸载模块标识: '$Id'。可选值为 1、2、3 或 all。" -ForegroundColor Red
+            Write-Host "[错误] 未知的卸载模块标识: '$Id'。可选值为 1、2、3、4 或 all。" -ForegroundColor Red
             return $false
         }
     }
@@ -243,10 +283,11 @@ function Invoke-InstallAll {
     $ok1 = Invoke-ModuleInstall -Id "1"
     $ok2 = Invoke-ModuleInstall -Id "2"
     $ok3 = Invoke-ModuleInstall -Id "3"
+    $ok4 = Invoke-ModuleInstall -Id "4"
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Cyan
-    if ($ok1 -and $ok2 -and $ok3) {
+    if ($ok1 -and $ok2 -and $ok3 -and $ok4) {
         Write-Host "全部推荐优化已安装完成！" -ForegroundColor Green
         Write-Host "温馨提示：" -ForegroundColor White
         Write-Host "  1. 打开 Chrome 访问 chrome://inspect/#remote-debugging（Edge 访问 edge://inspect/#remote-debugging）并勾选 Enable remote debugging"
@@ -255,7 +296,7 @@ function Invoke-InstallAll {
         Write-Host "部分模块未完全成功，请查看上方提示或运行 .\install.ps1 -Doctor 进行环境自检。" -ForegroundColor Yellow
     }
     Write-Host "============================================================" -ForegroundColor Cyan
-    return ($ok1 -and $ok2 -and $ok3)
+    return ($ok1 -and $ok2 -and $ok3 -and $ok4)
 }
 
 function Invoke-UninstallAll {
@@ -264,7 +305,8 @@ function Invoke-UninstallAll {
     $u1 = Invoke-ModuleUninstall -Id "1"
     $u2 = Invoke-ModuleUninstall -Id "2"
     $u3 = Invoke-ModuleUninstall -Id "3"
-    return ($u1 -and $u2 -and $u3)
+    $u4 = Invoke-ModuleUninstall -Id "4"
+    return ($u1 -and $u2 -and $u3 -and $u4)
 }
 
 function Invoke-Doctor {
@@ -296,6 +338,7 @@ function Show-UninstallMenu {
     Write-Host "  [1] 卸载模块 1: 桌面与浏览器极速操控 (Computer Use)"
     Write-Host "  [2] 卸载模块 2: 防误关托盘守护与置顶任务监控 (Close Guard + Task HUD)"
     Write-Host "  [3] 卸载模块 3: 历史对话分支与分享工具 (Branch & Share)"
+    Write-Host "  [4] 卸载模块 4: 精简阶段播报全局规则 (Codex 风格)"
     Write-Host "  [A] 卸载全部增强模块"
     Write-Host "  [B] 返回主菜单"
     Write-Host "----------------------------------------------------------------" -ForegroundColor DarkYellow
@@ -303,13 +346,14 @@ function Show-UninstallMenu {
     if ([Console]::IsInputRedirected) {
         $subRaw = [Console]::In.ReadLine()
     } else {
-        $subRaw = Read-Host "请输入卸载选项 [1/2/3/A/B]"
+        $subRaw = Read-Host "请输入卸载选项 [1/2/3/4/A/B]"
     }
     $subChoice = if ($null -ne $subRaw) { $subRaw.Trim().ToUpperInvariant() } else { "B" }
     switch ($subChoice) {
         "1" { [void](Invoke-ModuleUninstall -Id "1") }
         "2" { [void](Invoke-ModuleUninstall -Id "2") }
         "3" { [void](Invoke-ModuleUninstall -Id "3") }
+        "4" { [void](Invoke-ModuleUninstall -Id "4") }
         "A" { [void](Invoke-UninstallAll) }
         "B" { return }
         ""  { return }
@@ -333,6 +377,8 @@ function Show-InteractiveMenu {
         Write-Host "      防误关缩托盘 + 置顶轻透明小胶囊（实时监测主会话/Swarm/侧边聊天，托盘右键开关）" -ForegroundColor DarkGray
         Write-Host "  [3] 历史对话分支与跨用户分享工具 (Branch & Share)" -ForegroundColor Green
         Write-Host "      按项目分组管理对话，支持任意节点分叉及 .agyshare 跨机/Swarm 分享" -ForegroundColor DarkGray
+        Write-Host "  [4] 精简阶段播报全局规则 (Codex 风格)" -ForegroundColor Green
+        Write-Host "      简单任务静音，复杂任务仅在阶段切换附 1 句 ≤35 字进度（不覆盖现有规则）" -ForegroundColor DarkGray
         Write-Host ""
         Write-Host "  [A] 一键安装全部推荐优化" -ForegroundColor Cyan
         Write-Host "  [D] 运行环境与状态自检 (Doctor)" -ForegroundColor Yellow
@@ -346,7 +392,7 @@ function Show-InteractiveMenu {
                 break
             }
         } else {
-            $rawChoice = Read-Host "请输入选项 [1/2/3/A/D/U/Q]"
+            $rawChoice = Read-Host "请输入选项 [1/2/3/4/A/D/U/Q]"
         }
 
         $choice = if ($null -ne $rawChoice) { $rawChoice.Trim().ToUpperInvariant() } else { "Q" }
@@ -355,6 +401,7 @@ function Show-InteractiveMenu {
             "1" { [void](Invoke-ModuleInstall -Id "1") }
             "2" { [void](Invoke-ModuleInstall -Id "2") }
             "3" { [void](Invoke-ModuleInstall -Id "3") }
+            "4" { [void](Invoke-ModuleInstall -Id "4") }
             "A" { [void](Invoke-InstallAll) }
             "D" { [void](Invoke-Doctor) }
             "U" { Show-UninstallMenu }
@@ -366,7 +413,7 @@ function Show-InteractiveMenu {
                 continue
             }
             default {
-                Write-Host "[提示] 未识别的选项 '$rawChoice'，请输入 1、2、3、A、D、U 或 Q。" -ForegroundColor Yellow
+                Write-Host "[提示] 未识别的选项 '$rawChoice'，请输入 1、2、3、4、A、D、U 或 Q。" -ForegroundColor Yellow
                 continue
             }
         }

@@ -16,9 +16,9 @@
 装上 `close_guard` 之后：
 1. **手滑点 `✕` 不再掉线**：点击右上角 `✕` 或按 `Alt + F4`（Linux 含 `Ctrl + Q`）时，主窗口会**安静地隐藏到系统托盘**，而后台所有 AI 对话、终端命令与多智能体任务 **100% 继续全速运行**。
 2. **内置置顶轻透明小胶囊（无任务栏占位、零闪烁、0 Token 消耗）**：
-   - 实时监测**运行中 / 后台执行（含 Swarm 子任务）/ 侧边聊天（Side Questions）/ 刚完成**；
+   - 实时监测**运行中 / 后台执行（含 Swarm 子任务）/ 侧边聊天（Side Questions）/ 未读完成**，内置生成态（`status=8`）与终态回复（`step_type=15`）双校验，杜绝 Thinking/Working/工具调用中间步骤误报；
    - 任务结束时**绿点高亮 + 数字提示 + 2 秒无声轻气泡**（不播提示音、不抢焦点）；
-   - **单击展开、再点折叠（点外部空白处不收起，可常驻盯进度）**；运行完毕仅保留未读项，点击任务直达对应对话并自动消红；右键托盘图标点击 **`任务监控浮窗`**（或右键胶囊）可随时关闭/重开，并支持调节低/中/高透明度与深浅主题。
+   - **单击展开、再点折叠（点外部空白处不收起，可常驻盯进度）**；运行完毕仅保留未读项，**在 Antigravity 应用内阅读对话后约 1.5 秒自动同步消红**，点击任务也可直达对应对话；右键托盘图标点击 **`任务监控浮窗`**（或右键胶囊）可随时关闭/重开，并支持调节低/中/高透明度与深浅主题。
 3. **只有点 `Quit` 才真正退出**：只有当你明确在托盘图标菜单中点击 **`彻底退出 Antigravity (Quit)`** 时，才会彻底关闭 Antigravity。
 
 ---
@@ -128,6 +128,7 @@ Linux 版基于标准 X11 窗口事件机制实现（在 Ubuntu 登录界面的�
 | 文件 | 适用系统 | 作用说明 |
 | :--- | :--- | :--- |
 | [`antigravity_close_guard.pyw`](./antigravity_close_guard.pyw) | Windows 10/11 | Windows 无黑框后台托盘守护主程序（纯标准库实现，适配多显示器高分屏缩放） |
+| [`task_monitor.py`](./task_monitor.py) | 全平台 (Win/macOS/Linux) | 零任务栏、零闪烁置顶任务监控小胶囊（监测主会话/Swarm/侧边聊天，终态防误报 + 应用内已读自动同步） |
 | [`install_close_guard.ps1`](./install_close_guard.ps1) | Windows 10/11 | Windows 一键安装、平滑升级与开机自启配置脚本 |
 | [`uninstall_close_guard.ps1`](./uninstall_close_guard.ps1) | Windows 10/11 | Windows 一键停止守护、自动恢复隐藏窗口并清理脚本 |
 | [`antigravity_close_guard_linux.py`](./antigravity_close_guard_linux.py) | Linux (X11) | Ubuntu / Debian 系统托盘守护主程序（内置 `--self-test` 自检模式） |

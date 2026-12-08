@@ -25,8 +25,8 @@ Unless the user specifically requested only one module (e.g., *"only install clo
   ```
 
 Both installers **automatically adapt** to the detected environment:
-- **Antigravity 2.0 App & Antigravity IDE**: Configures `~/.gemini/config/mcp_config.json`, global routing rules, unified system tray close guard + always-on-top floating task monitor HUD (tracking main chats, Swarm/Subagents, and Side Questions), and Studio/CLI conversation branching + cross-user `.agyshare` sharing.
-- **`agy` CLI (`~/.gemini/antigravity-cli`)**: Automatically syncs MCP server entries into `~/.gemini/antigravity-cli/settings.json` (preserving user preferences), protects active `agy` terminal windows from accidental close (plus `agy-guard` `tmux` persistence on Linux/macOS), and supports branching `agy` CLI transcripts via `branch_conversation.py`.
+- **Antigravity 2.0 App & Antigravity IDE**: Configures `~/.gemini/config/mcp_config.json`, global routing & Codex-style concise progress narration rules (`~/.gemini/config/GEMINI.md`, idempotent non-destructive merge via `rules/install_rules.py`), unified system tray close guard + always-on-top floating task monitor HUD (tracking main chats, Swarm/Subagents, and Side Questions with terminal-step verification and in-app read auto-sync), and Studio/CLI conversation branching + cross-user `.agyshare` sharing.
+- **`agy` CLI (`~/.gemini/antigravity-cli`)**: Automatically syncs MCP server entries into `~/.gemini/antigravity-cli/settings.json` and concise progress rules into `~/.gemini/antigravity-cli/GEMINI.md` (preserving user preferences), protects active `agy` terminal windows from accidental close (plus `agy-guard` `tmux` persistence on Linux/macOS), and supports branching `agy` CLI transcripts via `branch_conversation.py`.
 - **Headless Linux SSH Servers**: Automatically skips X11-only GUI dependencies and configures headless-ready `chrome-devtools` MCP, `agy-guard` (`tmux` session wrapper), and CLI conversation branching.
 
 ## 3. Post-Install Verification & User Handoff
@@ -38,5 +38,5 @@ Both installers **automatically adapt** to the detected environment:
 
 ## 4. Clean Modular Uninstall
 
-- **Windows**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` (or append `-Module 1|2|3`)
-- **macOS & Linux**: `bash ./install.sh --uninstall` (or append `--module 1|2|3`)
+- **Windows**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` (or append `-Module 1|2|3|4`)
+- **macOS & Linux**: `bash ./install.sh --uninstall` (or append `--module 1|2|3|4`)
