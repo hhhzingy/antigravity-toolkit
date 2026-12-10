@@ -1735,6 +1735,13 @@ class FloatingTaskMonitorApp:
         self._was_expanded_on_press = False
         self._last_pill_sig: Any = None
         self._last_card_sig: Any = None
+        self._last_pill_alpha: float | None = None
+        self._last_card_alpha: float | None = None
+        self._last_card_geom: tuple[int, int, int, int] | None = None
+        self._last_card_layout_sig: Any = None
+        self._card_chrome_theme: str | None = None
+        self._card_widgets: dict[str, Any] = {}
+        self._card_row_refs: dict[tuple[str, str], dict[str, Any]] = {}
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._did_drag = False
         self._pill_w = 0
@@ -1993,8 +2000,23 @@ class FloatingTaskMonitorApp:
             alpha = p["active"]
         else:
             alpha = p["idle"]
+        if self._last_pill_alpha is not None and abs(self._last_pill_alpha - alpha) < 1e-6:
+            return
+        self._last_pill_alpha = alpha
         try:
             self.pill_win.attributes("-alpha", alpha)
+        except Exception:
+            pass
+
+    def _update_card_alpha(self, *, force: bool = False) -> None:
+        if self.card_win is None or not self.card_win.winfo_exists():
+            return
+        card_alpha = 0.86 if self.opacity_preset == "low" else (0.92 if self.opacity_preset == "medium" else 0.96)
+        if not force and self._last_card_alpha is not None and abs(self._last_card_alpha - card_alpha) < 1e-6:
+            return
+        self._last_card_alpha = card_alpha
+        try:
+            self.card_win.attributes("-alpha", card_alpha)
         except Exception:
             pass
 
@@ -2080,7 +2102,7 @@ class FloatingTaskMonitorApp:
         save_ui_state(self.ui_state)
         self._render_pill(force=True)
         if self.is_expanded:
-            self._render_card_contents()
+            self._render_card_contents(force_chrome=True)
 
     def _set_opacity_preset(self, preset: str) -> None:
         self.opacity_preset = preset
@@ -2088,10 +2110,7 @@ class FloatingTaskMonitorApp:
         save_ui_state(self.ui_state)
         self._update_pill_alpha()
         if self.is_expanded and self.card_win is not None:
-            try:
-                self.card_win.attributes("-alpha", 0.88 if preset == "low" else (0.93 if preset == "medium" else 0.97))
-            except Exception:
-                pass
+            self._update_card_alpha(force=True)
 
     def _reset_position(self) -> None:
         self.ui_state.pop("x", None)
@@ -2131,16 +2150,18 @@ class FloatingTaskMonitorApp:
             self.card_win = tk.Toplevel(self.root)
             self.card_win.withdraw()  # Hidden until fully built & styled (0 flash, 0 taskbar!)
             self.card_win.bind("<Escape>", lambda _e: self._close_card())
+            self._card_chrome_theme = None
+            self._card_widgets = {}
+            self._card_row_refs = {}
+            self._last_card_layout_sig = None
+            self._last_card_geom = None
+            self._last_card_alpha = None
 
         self._render_card_contents()
-        self._position_card_near_pill()
+        self._position_card_near_pill(force=True)
         # Keep no_activate=True & no FocusOut auto-hide so clicking outside NEVER collapses the pinned card!
         _prepare_hidden_toolwindow(self.card_win, rounded=True, no_activate=True)
-        card_alpha = 0.86 if self.opacity_preset == "low" else (0.92 if self.opacity_preset == "medium" else 0.96)
-        try:
-            self.card_win.attributes("-alpha", card_alpha)
-        except Exception:
-            pass
+        self._update_card_alpha(force=True)
         _reveal_window_smooth(self.card_win, no_activate=True)
 
     def _close_card(self) -> None:
@@ -2155,18 +2176,56 @@ class FloatingTaskMonitorApp:
         self._render_pill(force=True)
         self._update_pill_alpha()
 
-    def _render_card_contents(self) -> None:
-        if self.card_win is None or not self.card_win.winfo_exists():
-            return
-        self._rebuilding_card = True
-        try:
-            self._render_card_contents_inner()
-        finally:
-            self._rebuilding_card = False
+    @staticmethod
+    def _format_row_meta(item: TaskItem) -> str:
+        is_unread_done = item.state == "done" and item.is_unread
+        meta_parts: list[str] = []
+        if item.is_side_question and item.parent_title:
+            meta_parts.append(f"主会话: {_truncate_text(item.parent_title, 14)}")
+        elif item.project_name:
+            meta_parts.append(item.project_name)
+        if item.sub_running_count > 0:
+            names_preview = ", ".join(item.sub_names[:2])
+            if item.sub_running_count > 2:
+                names_preview += f" 等{item.sub_running_count}个"
+            meta_parts.append(f"+{item.sub_running_count} 子任务 ({names_preview})")
+        elif item.state == "background":
+            meta_parts.append("后台任务 / 子代理进行中")
+        elif is_unread_done:
+            meta_parts.append("刚刚运行完毕")
+        elif item.step_count > 0:
+            meta_parts.append(f"{item.step_count} 步")
+        return " · ".join(meta_parts)
 
-    def _render_card_contents_inner(self) -> None:
+    @staticmethod
+    def _format_row_time(item: TaskItem, now: float) -> str:
+        if item.state == "done" and item.completed_ts > 0:
+            return f"完成 {format_clock_time(item.completed_ts)}"
+        return format_relative_time(item.last_modified_ts, now)
+
+    def _card_layout_sig(self, snap: TaskSnapshot) -> Any:
+        """Structural signature of the expanded card; step_count increments do NOT change this."""
+        return (
+            self.theme_name,
+            snap.db_available,
+            snap.unread_done_count > 0,
+            tuple((x.conversation_id, x.state, x.is_unread, bool(self._format_row_meta(x))) for x in snap.running),
+            tuple((x.conversation_id, x.state, x.is_unread, bool(self._format_row_meta(x))) for x in snap.background),
+            tuple((x.conversation_id, x.state, x.is_unread, bool(self._format_row_meta(x))) for x in snap.done),
+        )
+
+    def _ensure_card_chrome(self, *, force_chrome: bool = False) -> None:
         if self.card_win is None or not self.card_win.winfo_exists():
             return
+        if (
+            not force_chrome
+            and self._card_chrome_theme == self.theme_name
+            and self._card_widgets
+            and self._card_widgets.get("canvas") is not None
+            and self._card_widgets["canvas"].winfo_exists()
+        ):
+            return
+
         tk = self.tk
         c = self.c
         for child in self.card_win.winfo_children():
@@ -2184,13 +2243,11 @@ class FloatingTaskMonitorApp:
         close_lbl.pack(side="right", padx=(self._s(6), 0))
         close_lbl.bind("<Button-1>", lambda _e: self._close_card())
 
-        if self.snapshot.unread_done_count > 0:
-            read_btn = tk.Label(
-                hdr, text="全部已读", font=self.f_sub, fg=c["done"], bg=c["done_soft"],
-                padx=self._s(6), pady=self._s(1), cursor="hand2",
-            )
-            read_btn.pack(side="right", padx=(0, self._s(4)))
-            read_btn.bind("<Button-1>", lambda _e: self._on_mark_all_read())
+        read_btn = tk.Label(
+            hdr, text="全部已读", font=self.f_sub, fg=c["done"], bg=c["done_soft"],
+            padx=self._s(6), pady=self._s(1), cursor="hand2",
+        )
+        read_btn.bind("<Button-1>", lambda _e: self._on_mark_all_read())
 
         tk.Frame(outer, bg=c["divider"], height=1).pack(fill="x")
 
@@ -2203,36 +2260,9 @@ class FloatingTaskMonitorApp:
 
         card_w = self._s(268)
         canvas.configure(width=card_w - 2)
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
-        canvas.bind_all("<MouseWheel>", lambda e: self._on_card_wheel(canvas, e))
+        canvas.bind("<Configure>", lambda e, cv=canvas, wid=win_id: cv.itemconfigure(wid, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e, cv=canvas: self._on_card_wheel(cv, e))
         canvas.pack(side="left", fill="both", expand=True)
-
-        now = time.time()
-        sections = [
-            ("正在运行", self.snapshot.running, c["running"], c["running_soft"]),
-            ("后台执行", self.snapshot.background, c["bg_task"], c["bg_task_soft"]),
-            ("运行完毕", self.snapshot.done, c["done"], c["done_soft"]),
-        ]
-
-        total_rows = 0
-        for sec_title, items, accent, accent_soft in sections:
-            if not items:
-                continue
-            sec_hdr = tk.Frame(inner, bg=c["card_bg"])
-            sec_hdr.pack(fill="x", padx=self._s(10), pady=(self._s(6), self._s(3)))
-            tk.Label(sec_hdr, text=f"{sec_title}  ({len(items)})", font=self.f_sec, fg=accent, bg=c["card_bg"]).pack(side="left")
-
-            for item in items:
-                total_rows += 1
-                self._build_task_row(inner, item, accent, accent_soft, now)
-
-        if total_rows == 0:
-            empty_msg = "当前没有正在运行或未读完成的任务" if self.snapshot.db_available else "尚未检测到 Antigravity 本地会话数据库"
-            tk.Label(
-                inner, text=empty_msg, font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"],
-                pady=self._s(18),
-            ).pack(fill="x")
 
         tk.Frame(outer, bg=c["divider"], height=1).pack(fill="x")
         ftr = tk.Frame(outer, bg=c["card_bg"])
@@ -2241,12 +2271,145 @@ class FloatingTaskMonitorApp:
             ftr, text="点击直达 · 含主会话/Swarm/侧边聊天", font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"]
         ).pack(side="left")
 
-        inner.update_idletasks()
-        req_h = inner.winfo_reqheight()
+        self._card_chrome_theme = self.theme_name
+        self._card_widgets = {
+            "outer": outer,
+            "hdr": hdr,
+            "read_btn": read_btn,
+            "read_btn_shown": False,
+            "canvas": canvas,
+            "inner": inner,
+            "win_id": win_id,
+            "canvas_h": -1,
+        }
+        self._card_row_refs = {}
+        self._last_card_layout_sig = None
+
+    def _update_card_rows_in_place(self, now: float) -> bool:
+        """
+        Update text labels in place without destroying or recreating ANY widget (literally 0 flicker
+        during step-by-step execution!). Returns True if all rows were updated cleanly.
+        """
+        for sec_key, items in (
+            ("running", self.snapshot.running),
+            ("background", self.snapshot.background),
+            ("done", self.snapshot.done),
+        ):
+            for item in items:
+                ref = self._card_row_refs.get((sec_key, item.conversation_id))
+                if not ref:
+                    return False
+                ref["item_box"][0] = item
+                new_title = _truncate_text(item.title, 20)
+                if ref["title_txt"] != new_title:
+                    ref["title_lbl"].configure(text=new_title)
+                    ref["title_txt"] = new_title
+                new_time = self._format_row_time(item, now)
+                if ref["time_txt"] != new_time:
+                    ref["time_lbl"].configure(text=new_time)
+                    ref["time_txt"] = new_time
+                new_meta = self._format_row_meta(item)
+                sub_lbl = ref.get("sub_lbl")
+                if sub_lbl is not None and ref["meta_txt"] != new_meta:
+                    sub_lbl.configure(text=new_meta)
+                    ref["meta_txt"] = new_meta
+        return True
+
+    def _render_card_contents(self, *, force_chrome: bool = False) -> None:
+        if self.card_win is None or not self.card_win.winfo_exists():
+            return
+        self._rebuilding_card = True
+        try:
+            self._render_card_contents_inner(force_chrome=force_chrome)
+        finally:
+            self._rebuilding_card = False
+
+    def _render_card_contents_inner(self, *, force_chrome: bool = False) -> None:
+        if self.card_win is None or not self.card_win.winfo_exists():
+            return
+        self._ensure_card_chrome(force_chrome=force_chrome)
+        cw_map = self._card_widgets
+        now = time.time()
+
+        # Fast path: when sections & item identities haven't changed (e.g. step_count increments),
+        # update labels in place -> ZERO widget destruction, ZERO geometry reflow, ZERO flicker!
+        layout_sig = self._card_layout_sig(self.snapshot)
+        if not force_chrome and layout_sig == self._last_card_layout_sig:
+            if self._update_card_rows_in_place(now):
+                return
+
+        tk = self.tk
+        c = self.c
+
+        # Toggle header "全部已读" button in place without rebuilding chrome
+        want_read_btn = self.snapshot.unread_done_count > 0
+        if want_read_btn != cw_map["read_btn_shown"]:
+            if want_read_btn:
+                cw_map["read_btn"].pack(side="right", padx=(0, self._s(4)))
+            else:
+                cw_map["read_btn"].pack_forget()
+            cw_map["read_btn_shown"] = want_read_btn
+
+        canvas = cw_map["canvas"]
+        win_id = cw_map["win_id"]
+        old_inner = cw_map["inner"]
+
+        # Double-buffered inner frame swap: build complete new_inner BEFORE removing old_inner!
+        new_inner = tk.Frame(canvas, bg=c["card_bg"])
+        new_refs: dict[tuple[str, str], dict[str, Any]] = {}
+
+        sections = [
+            ("running", "正在运行", self.snapshot.running, c["running"], c["running_soft"]),
+            ("background", "后台执行", self.snapshot.background, c["bg_task"], c["bg_task_soft"]),
+            ("done", "运行完毕", self.snapshot.done, c["done"], c["done_soft"]),
+        ]
+
+        total_rows = 0
+        for sec_key, sec_title, items, accent, accent_soft in sections:
+            if not items:
+                continue
+            sec_hdr = tk.Frame(new_inner, bg=c["card_bg"])
+            sec_hdr.pack(fill="x", padx=self._s(10), pady=(self._s(6), self._s(3)))
+            tk.Label(sec_hdr, text=f"{sec_title}  ({len(items)})", font=self.f_sec, fg=accent, bg=c["card_bg"]).pack(side="left")
+
+            for item in items:
+                total_rows += 1
+                new_refs[(sec_key, item.conversation_id)] = self._build_task_row(
+                    new_inner, item, accent, accent_soft, now
+                )
+
+        if total_rows == 0:
+            empty_msg = "当前没有正在运行或未读完成的任务" if self.snapshot.db_available else "尚未检测到 Antigravity 本地会话数据库"
+            tk.Label(
+                new_inner, text=empty_msg, font=self.f_sub, fg=c["text_muted"], bg=c["card_bg"],
+                pady=self._s(18),
+            ).pack(fill="x")
+
+        new_inner.bind("<Configure>", lambda _e, cv=canvas: cv.configure(scrollregion=cv.bbox("all")))
+        new_inner.update_idletasks()
+        req_h = new_inner.winfo_reqheight()
         max_body_h = self._s(290)
-        canvas.configure(height=min(max(self._s(58), req_h + self._s(6)), max_body_h))
-        self.card_win.update_idletasks()
-        self._position_card_near_pill()
+        target_h = min(max(self._s(58), req_h + self._s(6)), max_body_h)
+
+        # Atomic swap inside canvas window (prevents empty blank-card flash on structural change)
+        canvas.itemconfigure(win_id, window=new_inner, width=max(self._s(268) - 2, canvas.winfo_width()))
+        cw_map["inner"] = new_inner
+        self._card_row_refs = new_refs
+        self._last_card_layout_sig = layout_sig
+
+        if old_inner is not None and old_inner is not new_inner:
+            try:
+                old_inner.destroy()
+            except Exception:
+                pass
+
+        if target_h != cw_map["canvas_h"]:
+            canvas.configure(height=target_h)
+            cw_map["canvas_h"] = target_h
+            self.card_win.update_idletasks()
+            self._position_card_near_pill()
+        else:
+            canvas.configure(scrollregion=canvas.bbox("all"))
 
     def _on_card_wheel(self, canvas: Any, event: Any) -> None:
         if not self.is_expanded or self.card_win is None:
@@ -2259,7 +2422,9 @@ class FloatingTaskMonitorApp:
         except Exception:
             pass
 
-    def _build_task_row(self, parent: Any, item: TaskItem, accent: str, accent_soft: str, now: float) -> None:
+    def _build_task_row(
+        self, parent: Any, item: TaskItem, accent: str, accent_soft: str, now: float
+    ) -> dict[str, Any]:
         tk = self.tk
         c = self.c
 
@@ -2276,49 +2441,31 @@ class FloatingTaskMonitorApp:
 
         top_line = tk.Frame(content, bg=row_bg)
         top_line.pack(fill="x")
+        title_txt = _truncate_text(item.title, 20)
         title_lbl = tk.Label(
-            top_line, text=_truncate_text(item.title, 20),
+            top_line, text=title_txt,
             font=self.f_title, fg=c["text"], bg=row_bg, anchor="w",
         )
         title_lbl.pack(side="left", fill="x", expand=True)
 
-        time_str = (
-            f"完成 {format_clock_time(item.completed_ts)}"
-            if item.state == "done" and item.completed_ts > 0
-            else format_relative_time(item.last_modified_ts, now)
-        )
+        time_str = self._format_row_time(item, now)
         time_lbl = tk.Label(
             top_line, text=time_str, font=self.f_sub,
             fg=c["done"] if is_unread_done else c["text_muted"], bg=row_bg,
         )
         time_lbl.pack(side="right", padx=(self._s(6), 0))
 
-        meta_parts: list[str] = []
-        if item.is_side_question and item.parent_title:
-            meta_parts.append(f"主会话: {_truncate_text(item.parent_title, 14)}")
-        elif item.project_name:
-            meta_parts.append(item.project_name)
-        if item.sub_running_count > 0:
-            names_preview = ", ".join(item.sub_names[:2])
-            if item.sub_running_count > 2:
-                names_preview += f" 等{item.sub_running_count}个"
-            meta_parts.append(f"+{item.sub_running_count} 子任务 ({names_preview})")
-        elif item.state == "background":
-            meta_parts.append("后台任务 / 子代理进行中")
-        elif is_unread_done:
-            meta_parts.append("刚刚运行完毕")
-        elif item.step_count > 0:
-            meta_parts.append(f"{item.step_count} 步")
-
+        meta_str = self._format_row_meta(item)
         sub_lbl = None
-        if meta_parts:
+        if meta_str:
             sub_lbl = tk.Label(
-                content, text=" · ".join(meta_parts), font=self.f_sub,
+                content, text=meta_str, font=self.f_sub,
                 fg=c["text_sec"], bg=row_bg, anchor="w",
             )
             sub_lbl.pack(fill="x", pady=(self._s(2), 0))
 
         widgets = [row, content, top_line, title_lbl, time_lbl] + ([sub_lbl] if sub_lbl else [])
+        item_box = [item]
 
         def _set_bg(bg_col: str) -> None:
             for w in widgets:
@@ -2330,9 +2477,19 @@ class FloatingTaskMonitorApp:
         for w in widgets:
             w.bind("<Enter>", lambda _e: _set_bg(c["surface_hover"]))
             w.bind("<Leave>", lambda _e: _set_bg(row_bg))
-            w.bind("<Button-1>", lambda _e, it=item: self._on_task_clicked(it))
+            w.bind("<Button-1>", lambda _e, box=item_box: self._on_task_clicked(box[0]))
 
-    def _position_card_near_pill(self) -> None:
+        return {
+            "item_box": item_box,
+            "title_lbl": title_lbl,
+            "title_txt": title_txt,
+            "time_lbl": time_lbl,
+            "time_txt": time_str,
+            "sub_lbl": sub_lbl,
+            "meta_txt": meta_str,
+        }
+
+    def _position_card_near_pill(self, *, force: bool = False) -> None:
         if self.card_win is None or not self.card_win.winfo_exists():
             return
         self.card_win.update_idletasks()
@@ -2358,6 +2515,10 @@ class FloatingTaskMonitorApp:
         else:
             y = max(wt + self._s(6), wb - ch - self._s(6))
 
+        geom = (cw, ch, x, y)
+        if not force and geom == self._last_card_geom:
+            return
+        self._last_card_geom = geom
         self.card_win.geometry(f"{cw}x{ch}+{x}+{y}")
 
     def _on_task_clicked(self, item: TaskItem) -> None:
